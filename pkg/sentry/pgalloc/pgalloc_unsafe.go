@@ -26,6 +26,13 @@ func (c *chunkInfo) sliceAt(fr memmap.FileRange) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(c.mapping+uintptr(fr.Start&chunkMask))), fr.Length())
 }
 
+// Preconditions:
+//   - The FileRange represented by c is a superset of fr.
+//   - 0 <= lower < len(c.lowerMappings), and c.lowerMappings[lower] != 0.
+func (c *chunkInfo) lowerSliceAt(lower int, fr memmap.FileRange) []byte {
+	return unsafe.Slice((*byte)(unsafe.Pointer(c.lowerMappings[lower]+uintptr(fr.Start&chunkMask))), fr.Length())
+}
+
 func mincore(s []byte, buf []byte) error {
 	if _, _, errno := unix.RawSyscall(
 		unix.SYS_MINCORE,

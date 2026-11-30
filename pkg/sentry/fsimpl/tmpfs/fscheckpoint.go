@@ -153,5 +153,6 @@ func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *ta
 	for _, seg := range segs {
 		gap = rf.data.InsertFileRange(gap, memmap.MappableRange{seg.Start, seg.End}, seg.Value).NextGap()
 	}
+	rf.data.Restore(cb.fs.mf)
 	return nil
 }

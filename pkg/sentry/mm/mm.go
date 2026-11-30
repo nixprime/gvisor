@@ -186,6 +186,9 @@ type MemoryManager struct {
 	// locking.
 	as platform.AddressSpace `state:"nosave"`
 
+	// hasASMappings is true if any mappings may have been installed in as.
+	hasASMappings atomicbitops.Bool `state:"nosave"`
+
 	// If captureInvalidations is true, calls to MM.InvalidateTranslations() are
 	// recorded in capturedInvalidations rather than being applied immediately to
 	// pmas. This is to avoid a race condition in MM.Fork(); see that function

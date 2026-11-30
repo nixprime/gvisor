@@ -20,6 +20,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
@@ -53,6 +54,18 @@ func (mm *MemoryManager) afterLoad(ctx goContext.Context) {
 		}
 		mm.as = as
 	}
+	mm.activeMu.Lock()
+	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
+		pma := pseg.ValuePtr()
+		mf, ok := pma.file.(*pgalloc.MemoryFile)
+		if !ok {
+			continue
+		}
+		ar := pseg.Range()
+		pma.fileReadOnly = mf.RestoreFileMapping(mm, memmap.Uint64Range{Start: uint64(ar.Start), End: uint64(ar.End)}, pma.off)
+	}
+	mm.pmas.MergeAll()
+	mm.activeMu.Unlock()
 }
 
 const (

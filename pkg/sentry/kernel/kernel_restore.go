@@ -265,7 +265,7 @@ func (w *CheckpointWaitable) signal(gen CheckpointGeneration, err error) {
 // loadPrivateMemoryFiles loads the private MemoryFiles from mfmap and it reads
 // private MemoryFile metadata from `r`. This consumes bytes from `r`, so this
 // must be called only once.
-func loadPrivateMemoryFiles(ctx context.Context, r io.Reader, mfmap map[checkpoint.ResourceID]*pgalloc.MemoryFile, fsCheckpointed map[checkpoint.ResourceID]struct{}, opts *pgalloc.LoadOpts) error {
+func loadPrivateMemoryFiles(ctx context.Context, r io.Reader, mfmap map[checkpoint.ResourceID]*pgalloc.MemoryFile, fsCheckpointed map[checkpoint.ResourceID]struct{}, opts *pgalloc.LoadOpts, layers map[checkpoint.ResourceID][]pgalloc.LoadLayer) error {
 	// Load the metadata.
 	var meta privateMemoryFileMetadata
 	if _, err := state.Load(ctx, r, &meta); err != nil {
@@ -297,6 +297,8 @@ func loadPrivateMemoryFiles(ctx context.Context, r io.Reader, mfmap map[checkpoi
 			if !ok {
 				return fmt.Errorf("saved private memory file for %q was not configured on restore", fsID)
 			}
+			opts.Layers = layers[fsID]
+			delete(layers, fsID)
 			err := mf.LoadFrom(ctx, r, opts)
 			if err != nil {
 				return fmt.Errorf("failed to load MemoryFile %p fsID %q from Sentry state: %w", mf, fsID, err)
@@ -313,6 +315,8 @@ func loadPrivateMemoryFiles(ctx context.Context, r io.Reader, mfmap map[checkpoi
 		if !ok {
 			return fmt.Errorf("saved private memory file for %q was not configured on restore", fsID)
 		}
+		opts.Layers = layers[fsID]
+		delete(layers, fsID)
 		err := mf.LoadFrom(ctx, r, opts)
 		if err != nil {
 			return fmt.Errorf("failed to load MemoryFile %p fsID %q: %w", mf, fsID, err)
@@ -326,7 +330,7 @@ func (k *Kernel) loadMemoryFiles(ctx context.Context, r io.Reader) error {
 	if err := k.mf.LoadFrom(ctx, r, &opts); err != nil {
 		return fmt.Errorf("failed to load main MemoryFile %p: %w", k.mf, err)
 	}
-	if err := loadPrivateMemoryFiles(ctx, r, pgalloc.MemoryFileMapFromContext(ctx), FSCheckpointedMemoryFilesFromContext(ctx), &opts); err != nil {
+	if err := loadPrivateMemoryFiles(ctx, r, pgalloc.MemoryFileMapFromContext(ctx), FSCheckpointedMemoryFilesFromContext(ctx), &opts, nil); err != nil {
 		return fmt.Errorf("failed to load private MemoryFiles: %w", err)
 	}
 	return nil
@@ -370,6 +374,13 @@ type privateMFsInfo struct {
 	fsCheckpointed map[checkpoint.ResourceID]struct{}
 }
 
+// AsyncMFLoaderOpts holds options for AsyncMFLoader.
+type AsyncMFLoaderOpts struct {
+	PageLoadOpts pgalloc.AsyncPagesFileLoadOpts
+	ReuseUpper   bool
+	Layers       map[checkpoint.ResourceID][]pgalloc.LoadLayer
+}
+
 // NewAsyncMFLoader creates a new AsyncMFLoader. It takes ownership of
 // pagesMetadata and pagesFile. It creates a background goroutine that will
 // load all the MemoryFiles. The background goroutine immediately starts
@@ -378,52 +389,82 @@ type privateMFsInfo struct {
 // It takes ownership of the timeline, and will end it when done loading all
 // pages.
 func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) *AsyncMFLoader {
+	return NewAsyncMFLoaderWithOpts(pagesMetadata, pagesFile, mainMF, timeline, AsyncMFLoaderOpts{
+		PageLoadOpts: pageLoadOpts,
+	})
+}
+
+// NewAsyncMFLoaderWithOpts creates a new AsyncMFLoader with extended options,
+// supporting both dense pages files (pagesFile != nil) and manual page storage
+// (pagesFile == nil). It takes ownership of pagesMetadata, pagesFile, and any
+// files in loaderOpts.Layers.
+func NewAsyncMFLoaderWithOpts(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, loaderOpts AsyncMFLoaderOpts) *AsyncMFLoader {
 	mfl := &AsyncMFLoader{
 		privateMFsChan: make(chan privateMFsInfo, 1),
 	}
 	mfl.mainMFStartWg.Add(1)
 	mfl.metadataWg.Add(1)
 	mfl.loadWg.Add(1)
-	go mfl.backgroundGoroutine(pagesMetadata, pagesFile, mainMF, timeline, pageLoadOpts)
+	go mfl.backgroundGoroutine(pagesMetadata, pagesFile, mainMF, timeline, loaderOpts)
 	return mfl
 }
 
-func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) {
+func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, loaderOpts AsyncMFLoaderOpts) {
 	defer timeline.End()
 	defer pagesMetadata.Close()
+	remainingLayers := make(map[checkpoint.ResourceID][]pgalloc.LoadLayer, len(loaderOpts.Layers))
+	for id, ls := range loaderOpts.Layers {
+		remainingLayers[id] = ls
+	}
+	defer func() {
+		for _, ls := range remainingLayers {
+			for _, l := range ls {
+				if l.File != nil {
+					_ = l.File.Close()
+				}
+			}
+		}
+	}()
 	cu := cleanup.Make(func() {
 		mfl.metadataWg.Done()
 		mfl.loadWg.Done()
 	})
 	defer cu.Clean()
 
-	mfl.loadWg.Add(1)
-	apfl, err := pgalloc.StartAsyncPagesFileLoad(pagesFile, func(err error) {
-		defer mfl.loadWg.Done()
-		mfl.loadErr = err
-	}, timeline, pageLoadOpts) // transfers ownership of pagesFile
-	if err != nil {
-		mfl.loadWg.Done()
-		mfl.mainMetadataErr = err
-		mfl.metadataErr = err
-		mfl.mainMFStartWg.Done()
-		log.Warningf("Failed to start async page loading: %v", err)
-		return
-	}
-	cu.Add(apfl.MemoryFilesDone)
-	mfl.apfl = apfl
-
 	opts := pgalloc.LoadOpts{
-		PagesFile: apfl,
-		Timeline:  timeline,
+		PageStorage: pgalloc.PageStorageManual,
+		ReuseUpper:  loaderOpts.ReuseUpper,
+		Timeline:    timeline,
+	}
+	if pagesFile != nil {
+		mfl.loadWg.Add(1)
+		apfl, err := pgalloc.StartAsyncPagesFileLoad(pagesFile, func(err error) {
+			defer mfl.loadWg.Done()
+			mfl.loadErr = err
+		}, timeline, loaderOpts.PageLoadOpts) // transfers ownership of pagesFile
+		if err != nil {
+			mfl.loadWg.Done()
+			mfl.mainMetadataErr = err
+			mfl.metadataErr = err
+			mfl.mainMFStartWg.Done()
+			log.Warningf("Failed to start async page loading: %v", err)
+			return
+		}
+		cu.Add(apfl.MemoryFilesDone)
+		mfl.apfl = apfl
+		opts.PageStorage = pgalloc.PageStorageDensePagesFile
+		opts.PagesFile = apfl
 	}
 	// Note that we depend on opts.PagesFileOffset being carried between
 	// LoadFrom calls, so the same opts must be used for all calls.
 
+	opts.Layers = remainingLayers[checkpoint.ResourceID{}]
+	delete(remainingLayers, checkpoint.ResourceID{})
 	timeline.Reached("loading mainMF")
 	log.Infof("Loading metadata for main MemoryFile: %p", mainMF)
 	ctx := context.Background()
-	err = mainMF.LoadFrom(ctx, pagesMetadata, &opts)
+	err := mainMF.LoadFrom(ctx, pagesMetadata, &opts)
+	opts.Layers = nil
 	mfl.metadataErr = err
 	mfl.mainMetadataErr = err
 	mfl.mainMFStartWg.Done()
@@ -435,7 +476,7 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
 	info := <-mfl.privateMFsChan
 	timeline.Reached("received privateMFs info")
 	log.Infof("Loading metadata for %d private MemoryFiles", len(info.mfmap))
-	if err := loadPrivateMemoryFiles(ctx, pagesMetadata, info.mfmap, info.fsCheckpointed, &opts); err != nil {
+	if err := loadPrivateMemoryFiles(ctx, pagesMetadata, info.mfmap, info.fsCheckpointed, &opts, remainingLayers); err != nil {
 		log.Warningf("Failed to load private MemoryFiles: %v", err)
 		mfl.metadataErr = err
 		return

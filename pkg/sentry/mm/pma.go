@@ -802,7 +802,7 @@ func (mm *MemoryManager) BeginFileMappingReadOnly(mr memmap.Uint64Range, f memma
 		mm.pmas.MergeInsideRange(ar)
 		mm.pmas.MergeOutsideRange(ar)
 	}
-	if firstRemapAR.Length() == 0 || mm.as == nil {
+	if firstRemapAR.Length() == 0 || mm.as == nil || !mm.hasASMappings.Load() {
 		mm.activeMu.Unlock()
 		return nil
 	}
@@ -866,7 +866,7 @@ func (mm *MemoryManager) EndFileMappingReadOnly(mr memmap.Uint64Range, f memmap.
 		mm.pmas.MergeInsideRange(ar)
 		mm.pmas.MergeOutsideRange(ar)
 	}
-	if firstRemapAR.Length() == 0 || mm.as == nil {
+	if firstRemapAR.Length() == 0 || mm.as == nil || !mm.hasASMappings.Load() {
 		mm.activeMu.Unlock()
 		return
 	}

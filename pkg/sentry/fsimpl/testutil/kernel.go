@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs" // Required by Kernel.Init.
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -193,14 +194,14 @@ func newFakeExecutable(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds
 
 func createMemoryFile() (*pgalloc.MemoryFile, error) {
 	const memfileName = "test-memory"
-	memfd, err := memutil.CreateMemFD(memfileName, 0)
+	mf, err := pgalloc.NewMemoryFile(func(_ checkpoint.ResourceID, _ int) (*os.File, error) {
+		memfd, err := memutil.CreateMemFD(memfileName, 0)
+		if err != nil {
+			return nil, fmt.Errorf("error creating memfd: %w", err)
+		}
+		return os.NewFile(uintptr(memfd), memfileName), nil
+	}, pgalloc.MemoryFileOpts{})
 	if err != nil {
-		return nil, fmt.Errorf("error creating memfd: %v", err)
-	}
-	memfile := os.NewFile(uintptr(memfd), memfileName)
-	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{})
-	if err != nil {
-		_ = memfile.Close()
 		return nil, fmt.Errorf("error creating pgalloc.MemoryFile: %v", err)
 	}
 	return mf, nil

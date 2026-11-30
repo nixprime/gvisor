@@ -58,6 +58,14 @@ type Restore struct {
 	// uncompressed for background to work; if the checkpoint is compressed,
 	// background has no effect.
 	background bool
+
+	// reuseUpperLayer reuses the topmost layer of each MemoryFile as its mutable
+	// upper layer when restoring a manual-page-storage checkpoint.
+	reuseUpperLayer bool
+
+	// layersFile optionally overrides <image-path>/layers.json when restoring
+	// MemoryFile layers.
+	layersFile string
 }
 
 // Name implements subcommands.Command.Name.
@@ -83,6 +91,8 @@ func (r *Restore) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&r.direct, "direct", false, "deprecated, use --direct-io=on")
 	f.Var(&r.directIO, "direct-io", "use O_DIRECT for reading checkpoint pages file. Values: auto|on|off (default auto). auto enables it for GPU restores if the filesystem supports it.")
 	f.BoolVar(&r.background, "background", true, "allow image loading to continue after restore exits (requires uncompressed checkpoint)")
+	f.BoolVar(&r.reuseUpperLayer, "reuse-upper-layer", false, "reuse the topmost layer of each MemoryFile as its writable upper layer (requires manual page storage)")
+	f.StringVar(&r.layersFile, "layers-file", "", "JSON file describing MemoryFile layer backing files (defaults to <image-path>/layers.json if present)")
 
 	// Unimplemented flags necessary for compatibility with docker.
 
@@ -201,8 +211,22 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 		runArgs.Spec = c.Spec
 	}
 
+	var layers []sandbox.MemoryFileLayer
+	if r.layersFile != "" {
+		layers, err = sandbox.ReadLayersFile(r.layersFile)
+		if err != nil {
+			return util.Errorf("reading layers-file %q: %v", r.layersFile, err)
+		}
+	}
+
 	log.Debugf("Restore: %v", r.imagePath)
-	err = c.Restore(conf, r.imagePath, r.directIO, r.background, nil /* networkArgs */)
+	err = c.RestoreWithOpts(conf, sandbox.RestoreOpts{
+		ImagePath:       r.imagePath,
+		DirectIO:        r.directIO,
+		Background:      r.background,
+		ReuseUpperLayer: r.reuseUpperLayer,
+		Layers:          layers,
+	})
 	if err != nil {
 		return util.Errorf("restoring container: %v", err)
 	}

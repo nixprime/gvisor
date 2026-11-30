@@ -3321,7 +3321,7 @@ func TestCreateMemoryFileCustomFile(t *testing.T) {
 		t.Fatalf("CreateTemp failed: %v", err)
 	}
 	name := f.Name()
-	mf, err := createMemoryFile(f, false /* appHugePages */, HostTHP{}, 0)
+	mf, err := createMemoryFile(nil, f, &config.Config{MemoryFileCopyUpAlignShift: -1}, HostTHP{}, false /* forRestore */)
 	if err != nil {
 		t.Fatalf("createMemoryFile failed: %v", err)
 	}

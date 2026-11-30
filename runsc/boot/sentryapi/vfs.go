@@ -28,6 +28,9 @@ const (
 	// AppMemoryFileName is the file name created inside --app-memory-file-dir
 	// for the main application MemoryFile.
 	AppMemoryFileName = "main.mem"
+
+	// UnnamedContainerPrefix starts the names given to containers that have none.
+	UnnamedContainerPrefix = "__no_name_"
 )
 
 // SelfFilestorePath returns the path at which the self filestore file is

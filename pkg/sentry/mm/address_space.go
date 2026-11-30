@@ -114,6 +114,7 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 			// we can check ctx.Killed() reasonably frequently.
 			const singleMapThreshold = 1 << 30
 			precommit := platformEffect == memmap.PlatformEffectCommit
+			mm.hasASMappings.Store(true)
 			mapChunk := func(thisReqAR, thisOptAR hostarch.AddrRange) error {
 				err := mm.as.MapFile(thisOptAR.Start, pma.file, pseg.fileRangeOf(thisReqAR), pseg.fileRangeOf(thisOptAR), perms, precommit)
 				if err != nil {

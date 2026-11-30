@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -35,8 +37,10 @@ import (
 	"gvisor.dev/gvisor/pkg/goid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/ringdeque"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	pgallocpb "gvisor.dev/gvisor/pkg/sentry/pgalloc/pgalloc_metadata_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
@@ -47,6 +51,14 @@ import (
 	"gvisor.dev/gvisor/pkg/syncevent"
 	"gvisor.dev/gvisor/pkg/timing"
 )
+
+// SavedLayers returns a copy of the layer IDs most recently saved by SaveTo or
+// loaded by LoadFrom.
+func (f *MemoryFile) SavedLayers() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.lastSavedLayers)
+}
 
 // MarkSavable marks f as savable.
 func (f *MemoryFile) MarkSavable() {
@@ -63,11 +75,19 @@ func (f *MemoryFile) ResourceID() checkpoint.ResourceID {
 	return f.opts.ResourceID
 }
 
-func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
+func (f *MemoryFile) exportMetadataProto(upperLayerID string) *pgallocpb.MemoryFileMetadataProto {
 	pb := &pgallocpb.MemoryFileMetadataProto{
-		Version:     1,
+		Version:     2,
 		Subreleased: make(map[uint64]uint64, len(f.subreleased)),
 	}
+	lowerLayerIdx := make([]uint32, len(f.lowers))
+	for i, ll := range f.lowers {
+		lowerLayerIdx[i] = uint32(len(pb.Layers))
+		pb.Layers = append(pb.Layers, ll.ids...)
+	}
+	upperIdx := uint32(len(pb.Layers))
+	pb.Layers = append(pb.Layers, upperLayerID)
+
 	for k, v := range f.subreleased {
 		pb.Subreleased[k] = v
 	}
@@ -88,12 +108,22 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 			KnownCommitted: val.knownCommitted,
 		})
 	}
+	layerForUnfree := func(val unfreeInfo) uint32 {
+		if val.refs == 0 {
+			return 0
+		}
+		if val.lower < 0 {
+			return upperIdx
+		}
+		return lowerLayerIdx[val.lower]
+	}
 	for s := f.unfreeSmall.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		val := s.Value()
 		pb.UnfreeSmall = append(pb.UnfreeSmall, &pgallocpb.UnfreeRangeProto{
 			Start: s.Start(),
 			End:   s.End(),
 			Refs:  val.refs,
+			Layer: layerForUnfree(val),
 		})
 	}
 	for s := f.unfreeHuge.FirstSegment(); s.Ok(); s = s.NextSegment() {
@@ -102,6 +132,7 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 			Start: s.Start(),
 			End:   s.End(),
 			Refs:  val.refs,
+			Layer: layerForUnfree(val),
 		})
 	}
 	for s := f.unwasteSmall.FirstSegment(); s.Ok(); s = s.NextSegment() {
@@ -119,18 +150,135 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 	return pb
 }
 
-func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) error {
-	if pb.Version != 1 {
-		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
+func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto, opts *LoadOpts) ([]lowerLayer, *os.File, error) {
+	const unmappedLayer = -2
+	var (
+		lowers          []lowerLayer
+		reusedUpperFile *os.File
+		savedIdxToLower []int
+	)
+	switch pb.Version {
+	case 1:
+		if opts.PageStorage == PageStorageManual || opts.ReuseUpper || len(opts.Layers) != 0 {
+			return nil, nil, fmt.Errorf("MemoryFileMetadataProto version 1 does not support layers or PageStorageManual")
+		}
+	case 2:
+		if len(pb.Layers) == 0 {
+			return nil, nil, fmt.Errorf("MemoryFileMetadataProto version 2 has empty layers list")
+		}
+		savedIDToIdx := make(map[string]int, len(pb.Layers))
+		for i, id := range pb.Layers {
+			if id == "" {
+				return nil, nil, fmt.Errorf("empty layer ID at index %d", i)
+			}
+			if _, exists := savedIDToIdx[id]; exists {
+				return nil, nil, fmt.Errorf("duplicate saved layer ID %q", id)
+			}
+			savedIDToIdx[id] = i
+		}
+		savedIdxToLower = make([]int, len(pb.Layers))
+		for i := range savedIdxToLower {
+			savedIdxToLower[i] = unmappedLayer
+		}
+
+		lowerSpecs := opts.Layers
+		if opts.ReuseUpper {
+			if opts.PageStorage != PageStorageManual {
+				return nil, nil, fmt.Errorf("LoadOpts.ReuseUpper requires PageStorageManual, got %v", opts.PageStorage)
+			}
+			if len(opts.Layers) == 0 {
+				return nil, nil, fmt.Errorf("LoadOpts.ReuseUpper requires non-empty LoadOpts.Layers")
+			}
+			upperSpec := opts.Layers[len(opts.Layers)-1]
+			if upperSpec.File == nil {
+				return nil, nil, fmt.Errorf("reused upper LoadLayer has nil File")
+			}
+			if len(upperSpec.IDs) == 0 {
+				return nil, nil, fmt.Errorf("reused upper LoadLayer has empty IDs")
+			}
+			startIdx, ok := savedIDToIdx[upperSpec.IDs[0]]
+			if !ok {
+				return nil, nil, fmt.Errorf("reused upper LoadLayer ID %q not found in saved layers", upperSpec.IDs[0])
+			}
+			if startIdx+len(upperSpec.IDs) != len(pb.Layers) {
+				return nil, nil, fmt.Errorf("reused upper LoadLayer IDs %v do not end at topmost saved layer %q", upperSpec.IDs, pb.Layers[len(pb.Layers)-1])
+			}
+			for k, id := range upperSpec.IDs {
+				if pb.Layers[startIdx+k] != id {
+					return nil, nil, fmt.Errorf("reused upper LoadLayer IDs %v are not consecutive in saved layers %v", upperSpec.IDs, pb.Layers)
+				}
+				savedIdxToLower[startIdx+k] = -1
+			}
+			reusedUpperFile = upperSpec.File
+			lowerSpecs = opts.Layers[:len(opts.Layers)-1]
+		} else if opts.PageStorage != PageStorageManual {
+			// Upper layer contents are loaded from r or PagesFile.
+			savedIdxToLower[len(pb.Layers)-1] = -1
+		}
+
+		type orderedLower struct {
+			startIdx int
+			spec     LoadLayer
+		}
+		ordered := make([]orderedLower, 0, len(lowerSpecs))
+		for i, spec := range lowerSpecs {
+			if spec.File == nil {
+				return nil, nil, fmt.Errorf("LoadOpts.Layers[%d] has nil File", i)
+			}
+			if len(spec.IDs) == 0 {
+				return nil, nil, fmt.Errorf("LoadOpts.Layers[%d] has empty IDs", i)
+			}
+			startIdx, ok := savedIDToIdx[spec.IDs[0]]
+			if !ok {
+				return nil, nil, fmt.Errorf("LoadOpts.Layers[%d] ID %q not found in saved layers", i, spec.IDs[0])
+			}
+			if startIdx+len(spec.IDs) > len(pb.Layers) {
+				return nil, nil, fmt.Errorf("LoadOpts.Layers[%d] IDs %v exceed saved layers %v", i, spec.IDs, pb.Layers)
+			}
+			for k, id := range spec.IDs {
+				if pb.Layers[startIdx+k] != id {
+					return nil, nil, fmt.Errorf("LoadOpts.Layers[%d] IDs %v are not consecutive in saved layers %v", i, spec.IDs, pb.Layers)
+				}
+			}
+			ordered = append(ordered, orderedLower{startIdx: startIdx, spec: spec})
+		}
+		slices.SortFunc(ordered, func(a, b orderedLower) int {
+			return a.startIdx - b.startIdx
+		})
+		lowers = make([]lowerLayer, len(ordered))
+		for li, ol := range ordered {
+			for k := range ol.spec.IDs {
+				savedIdx := ol.startIdx + k
+				if savedIdxToLower[savedIdx] != unmappedLayer {
+					return nil, nil, fmt.Errorf("saved layer %q is mapped by multiple LoadLayers", pb.Layers[savedIdx])
+				}
+				savedIdxToLower[savedIdx] = li
+			}
+			lowers[li] = lowerLayer{
+				ids:  slices.Clone(ol.spec.IDs),
+				file: ol.spec.File,
+			}
+		}
+		if len(lowers) != 0 && f.opts.MemoryAccounting == MemoryAccountingCommitted {
+			return nil, nil, fmt.Errorf("cannot restore MemoryFile with lower layers when MemoryAccounting is MemoryAccountingCommitted")
+		}
+	default:
+		return nil, nil, fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
 	}
+
 	f.subreleased = make(map[uint64]uint64, len(pb.Subreleased))
 	for k, v := range pb.Subreleased {
 		f.subreleased[k] = v
 	}
 	chunks := make([]chunkInfo, len(pb.Chunks))
 	for i, c := range pb.Chunks {
+		var lowerMappings []uintptr
+		if len(lowers) != 0 {
+			lowerMappings = make([]uintptr, len(lowers))
+		}
 		chunks[i] = chunkInfo{
-			huge: c.Huge,
+			lowerMappings: lowerMappings,
+			huge:          c.Huge,
 		}
 	}
 	f.chunks.Store(&chunks)
@@ -149,13 +297,51 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	if f.opts.MemoryAccounting == MemoryAccountingAllocated {
 		f.acctAllocatedBytes.Store(acctAllocatedBytes)
 	}
+
+	resolveLower := func(s *pgallocpb.UnfreeRangeProto) (int, error) {
+		if s.Refs == 0 || pb.Version == 1 {
+			return -1, nil
+		}
+		if int(s.Layer) >= len(savedIdxToLower) {
+			return 0, fmt.Errorf("unfree range [%#x, %#x) references out-of-bounds layer index %d (num layers %d)", s.Start, s.End, s.Layer, len(savedIdxToLower))
+		}
+		lower := savedIdxToLower[s.Layer]
+		if lower == unmappedLayer {
+			return 0, fmt.Errorf("unfree range [%#x, %#x) references missing layer %q (index %d)", s.Start, s.End, pb.Layers[s.Layer], s.Layer)
+		}
+		return lower, nil
+	}
+
 	f.unfreeSmall.RemoveAll()
 	for _, s := range pb.UnfreeSmall {
-		f.unfreeSmall.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs})
+		lower, err := resolveLower(s)
+		if err != nil {
+			return nil, nil, err
+		}
+		f.unfreeSmall.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs, lower: lower})
 	}
 	f.unfreeHuge.RemoveAll()
 	for _, s := range pb.UnfreeHuge {
-		f.unfreeHuge.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs})
+		lower, err := resolveLower(s)
+		if err != nil {
+			return nil, nil, err
+		}
+		f.unfreeHuge.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs, lower: lower})
+	}
+	if len(lowers) != 0 {
+		for _, unfree := range []*unfreeSet{&f.unfreeSmall, &f.unfreeHuge} {
+			for s := unfree.FirstSegment(); s.Ok(); s = s.NextSegment() {
+				if uf := s.ValuePtr(); uf.refs > 0 && uf.lower >= 0 {
+					f.memAcct.MutateRange(s.Range(), func(maseg memAcctIterator) bool {
+						ma := maseg.ValuePtr()
+						ma.knownCommitted = false
+						ma.commitSeq = 0
+						return true
+					})
+				}
+			}
+		}
+		f.memAcct.MergeAll()
 	}
 	f.unwasteSmall.RemoveAll()
 	for _, s := range pb.UnwasteSmall {
@@ -165,35 +351,92 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	for _, s := range pb.UnwasteHuge {
 		f.unwasteHuge.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unwasteInfo{})
 	}
-	return nil
+	f.lastSavedLayers = slices.Clone(pb.Layers)
+	return lowers, reusedUpperFile, nil
 }
 
 // SaveOpts provides options to MemoryFile.SaveTo().
 type SaveOpts struct {
-	// If PagesFile is not nil, then page contents will be written to PagesFile
-	// rather than to w.
+	// PageStorage controls where the upper layer's contents will be stored.
+	PageStorage PageStorageMode
+
+	// If PageStorage is PageStorageDensePagesFile, then page contents are
+	// written to PagesFile.
 	PagesFile *AsyncPagesFileSave
 
-	// If ExcludeCommittedZeroPages is true, SaveTo() will scan both committed
-	// and possibly-committed pages to find zero pages, whose contents are
-	// saved implicitly rather than explicitly to reduce checkpoint size. If
-	// ExcludeCommittedZeroPages is false, SaveTo() will scan only
-	// possibly-committed pages to find zero pages.
-	//
-	// Enabling ExcludeCommittedZeroPages will usually increase the time taken
-	// by SaveTo() (due to the larger number of pages that must be scanned),
-	// but may instead improve SaveTo() and LoadFrom() time, and checkpoint
-	// size, if the application has many committed zero pages.
-	ExcludeCommittedZeroPages bool
+	// ZeroPagesScan controls zero page scanning, which is used to exclude
+	// zero-filled pages from storage.
+	ZeroPagesScan SaveZeroPagesScanMode
 
-	// If ExitAfterSaving is true, the sentry exits soon after SaveTo()
-	// returns, so SaveTo() may leave zero pages that are already committed on
-	// the host in place rather than decommit them.
+	// If ExitAfterSaving is true, the sentry exits soon after SaveTo() returns,
+	// so SaveTo() may leave zero pages that are already committed on the host
+	// in place rather than decommit them, and (if PageStorage is
+	// PageStorageManual) will preserve the upper layer file on exit.
+	// If ExitAfterSaving is false and PageStorage is PageStorageManual, the
+	// caller must call PushUpperLayer before resuming mutation of the
+	// MemoryFile to stop mutation of the previous upper layer file.
 	ExitAfterSaving bool
 }
 
+// PageStorageMode is the type of SaveOpts.PageStorage and LoadOpts.PageStorage.
+type PageStorageMode uint8
+
+const (
+	// PageStorageInline indicates that upper layer contents are stored in the
+	// same stream as MemoryFile metadata.
+	//
+	// PageStorageInline must be the zero value of PageStorageMode.
+	PageStorageInline PageStorageMode = iota
+
+	// PageStorageDensePagesFile indicates that upper layer contents are stored
+	// in a separate file from metadata, written via SaveOpts.PagesFile and read
+	// via LoadOpts.PagesFile.
+	PageStorageDensePagesFile
+
+	// PageStorageManual indicates that upper layer contents are not stored by
+	// SaveTo. Clients are responsible for storing the MemoryFile's upper layer
+	// file and providing it in LoadOpts.Layers.
+	PageStorageManual
+)
+
+// SaveZeroPagesScanMode is the type of SaveOpts.ZeroPagesScan.
+type SaveZeroPagesScanMode uint8
+
+const (
+	// ZeroPagesScanUncommitted scans unknown-commitment pages.
+	ZeroPagesScanUncommitted SaveZeroPagesScanMode = iota
+
+	// ZeroPagesScanAll scans unknown-commitment and known-committed pages.
+	ZeroPagesScanAll
+
+	// ZeroPagesScanNone disables scanning.
+	ZeroPagesScanNone
+)
+
 // SaveTo writes f's state to the given stream.
 func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) error {
+	switch opts.PageStorage {
+	case PageStorageInline:
+		if opts.PagesFile != nil {
+			return fmt.Errorf("SaveOpts.PagesFile must be nil when PageStorage is PageStorageInline")
+		}
+	case PageStorageDensePagesFile:
+		if opts.PagesFile == nil {
+			return fmt.Errorf("SaveOpts.PagesFile must be non-nil when PageStorage is PageStorageDensePagesFile")
+		}
+	case PageStorageManual:
+		if opts.PagesFile != nil {
+			return fmt.Errorf("SaveOpts.PagesFile must be nil when PageStorage is PageStorageManual")
+		}
+	default:
+		return fmt.Errorf("invalid SaveOpts.PageStorage: %v", opts.PageStorage)
+	}
+	switch opts.ZeroPagesScan {
+	case ZeroPagesScanUncommitted, ZeroPagesScanAll, ZeroPagesScanNone:
+	default:
+		return fmt.Errorf("invalid SaveOpts.ZeroPagesScan: %v", opts.ZeroPagesScan)
+	}
+
 	if err := f.AwaitLoadAll(); err != nil {
 		return fmt.Errorf("previous async page loading failed: %w", err)
 	}
@@ -215,7 +458,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	// Register this MemoryFile with async page saving if a pages file has been
 	// provided.
 	var amfs *asyncMemoryFileSave
-	if opts.PagesFile != nil {
+	if opts.PageStorage == PageStorageDensePagesFile {
 		var sf stateio.SourceFile
 		if opts.PagesFile.aw.NeedRegisterSourceFD() {
 			fileSize := uint64(len(f.chunksLoad())) * chunkSize
@@ -232,304 +475,358 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		}
 	}
 
-	// We only want to explicitly include pages containing non-zero bytes in
-	// the checkpoint, to reduce the size of the checkpoint and improve restore
-	// performance. Scan pages for non-zero bytes and ensure that they are
-	// marked known-committed.
-	//
-	// If async page saving is enabled, emit writes to the pages file during
-	// scanning, which is feasible since the pages metadata file and pages file
-	// are distinct. If async page saving is disabled, we can't do this since
-	// pages would be written to the state file before the metadata needed to
-	// determine where to load them to. (We could instead emit one memAcct
-	// segment at a time, immediately before the contents of the pages it
-	// represents. However, each call to state.Save() writes some overhead
-	// (header and type information), which would bloat the state file and slow
-	// down loading when the number of memAcct segments is large.)
-	timeScanStart := gohacks.Nanotime()
-	var (
-		allocatedBytes          uint64
-		alreadyCommittedBytes   uint64
-		newCommittedBytes       uint64
-		alreadyUncommittedBytes uint64
-		newUncommittedBytes     uint64
-		hostHoleBytes           uint64
-		queuedPageBytes         uint64
-	)
-	asyncWritePages := func(fr memmap.FileRange) {}
-	if amfs != nil {
-		asyncWritePages = func(fr memmap.FileRange) {
-			amount := fr.Length()
-			queuedPageBytes += amount
-			amfs.pf.mu.Lock()
-			amfs.pf.unsaved.PushBack(apsRange{
-				amfs:      amfs,
-				FileRange: fr,
-			})
-			amfs.pf.saveOff += amount
-			amfs.pf.mu.Unlock()
-			amfs.pf.stStatus.Notify(apsSTPending)
-		}
-	}
-
-	// Reading an uncommitted page to determine if it is zero-filled will cause
-	// it to become committed. Thus, we need to decommit zero-filled pages that
-	// were not previously known to be committed to avoid increasing memory
-	// usage during scanning. Batch decommitment of transiently-committed pages
-	// to reduce host syscalls.
-	var (
-		decommitWarnOnce  sync.Once
-		decommitPendingFR memmap.FileRange
-		decommitCount     uint64
-	)
-	decommitNow := func(fr memmap.FileRange) {
-		decommitCount++
-		if err := f.decommitFile(fr); err != nil {
-			// This doesn't impact the correctness of saved memory, it just
-			// means that we're incrementally more likely to OOM. Complain, but
-			// don't abort saving.
-			decommitWarnOnce.Do(func() {
-				log.Warningf("Decommitting MemoryFile offsets %v while saving failed: %v", fr, err)
-			})
-		}
-	}
-	decommitAddPage := func(off uint64) {
-		// Invariants:
-		// (1) All of decommitPendingFR lies within a single huge page.
-		// (2) decommitPendingFR.End is hugepage-aligned iff
-		// decommitPendingFR.Length() == 0.
-		end := off + uint64(hostarch.PageSize)
-		if decommitPendingFR.End == off {
-			// Merge with the existing range. By invariants, the page {off,
-			// end} must be within the same huge page as the rest of
-			// decommitPendingFR.
-			decommitPendingFR.End = end
-		} else {
-			// Decommit the existing range and start a new one.
-			if decommitPendingFR.Length() != 0 {
-				decommitNow(decommitPendingFR)
-			}
-			decommitPendingFR = memmap.FileRange{off, end}
-		}
-		// Maintain invariants by decommitting if we've reached the end of the
-		// containing huge page.
-		if hostarch.IsHugePageAligned(end) {
-			decommitNow(decommitPendingFR)
-			decommitPendingFR = memmap.FileRange{}
-		}
-	}
-
-	// Batch updates to f.memAcct to reduce set mutation overhead.
-	//
-	// Invariant: If updatePendingFR.Length() != 0, all of updatePendingFR
-	// corresponds to a single segment in f.memAcct.
-	var (
-		updatePendingFR           memmap.FileRange
-		updatePendingWasCommitted bool
-		updatePendingNowCommitted bool
-	)
-	updateNow := func(maseg memAcctIterator, fr memmap.FileRange, wasCommitted, nowCommitted bool) memAcctIterator {
-		amount := fr.Length()
-		if amount == 0 {
-			return maseg
-		}
-		if wasCommitted != nowCommitted {
-			maseg = f.memAcct.Isolate(maseg, fr)
-			ma := maseg.ValuePtr()
-			if nowCommitted {
-				ma.knownCommitted = true
-				ma.commitSeq = 0
-				f.knownCommittedBytes += amount
-				if f.opts.MemoryAccounting == MemoryAccountingCommitted {
-					usage.MemoryAccounting.Inc(amount, ma.kind, ma.memCgID)
-				}
-			} else {
-				ma.knownCommitted = false
-				ma.commitSeq = f.commitSeq
-				f.knownCommittedBytes -= amount
-				if f.opts.MemoryAccounting == MemoryAccountingCommitted {
-					usage.MemoryAccounting.Dec(amount, ma.kind, ma.memCgID)
-				}
-			}
-			maseg = f.memAcct.Unisolate(maseg)
-		}
-		if nowCommitted {
-			asyncWritePages(fr)
-		}
-		return maseg
-	}
-	// Precondition: maseg.Range().IsSupersetOf(fr).
-	// Postcondition: The returned memAcctIterator.Range().IsSupersetOf(fr).
-	updateAddRange := func(maseg memAcctIterator, fr memmap.FileRange, wasCommitted, nowCommitted bool) memAcctIterator {
-		if updatePendingFR.End == fr.Start && updatePendingWasCommitted == wasCommitted && updatePendingNowCommitted == nowCommitted {
-			updatePendingFR.End = fr.End
-			return maseg
-		}
-		if updatePendingFR.Length() != 0 {
-			maseg = updateNow(maseg, updatePendingFR, updatePendingWasCommitted, updatePendingNowCommitted)
-			if maseg.End() == fr.Start {
-				maseg = maseg.NextSegment()
-			}
-		}
-		updatePendingFR = fr
-		updatePendingWasCommitted = wasCommitted
-		updatePendingNowCommitted = nowCommitted
-		return maseg
-	}
-	updateFlush := func(maseg memAcctIterator) memAcctIterator {
-		if updatePendingFR.Length() != 0 {
-			maseg = updateNow(maseg, updatePendingFR, updatePendingWasCommitted, updatePendingNowCommitted)
-		}
-		updatePendingFR = memmap.FileRange{}
-		return maseg
-	}
-
-	dataSeeker := f.newHostFileDataSeeker()
-	// With dataSeeker, every page scanned below is already committed on the
-	// host, so keeping committed zero pages in place does not raise memory
-	// usage.
-	decommitZeroPages := !opts.ExitAfterSaving || dataSeeker == nil
-	zeroPage := make([]byte, hostarch.PageSize)
-	// f.mu is unlocked below, allowing concurrent calls to f.UpdateUsage() to
-	// observe pages that we transiently commit (for comparisons to zero) or
-	// leave committed (if opts.ExcludeCommittedZeroPages is true). Set
-	// f.isSaving to prevent this.
 	if f.isSaving {
 		panic(fmt.Sprintf("pgalloc.MemoryFile(%p).SaveTo() called concurrently", f))
 	}
 	f.isSaving = true
 	defer func() { f.isSaving = false }()
-	// An f.updateUsageLocked() that is still in progress skips merging the
-	// segments it split in f.memAcct, since we hold an iterator into it
-	// across f.mu unlocks below.
-	f.memAcct.MergeAll()
-	// Reset f.commitSeq and memAcctInfo.commitSeq to 0 to make more segments
-	// in f.memAcct mergeable. This is safe because f.updateUsageLocked() is
-	// excluded by f.isSaving being set to true.
-	f.commitSeq = 0
-	maseg := f.memAcct.FirstSegment()
-	unscannedStart := uint64(0)
-	scanRange := func(fr memmap.FileRange, wasCommitted bool) {
-		if fr.Length() == 0 {
-			return
+
+	var queuedPageBytes uint64
+	if opts.PageStorage == PageStorageManual && opts.ZeroPagesScan == ZeroPagesScanNone {
+		// Nothing to scan or write to a pages file; validate memAcct and reset
+		// commitSeq to make segments mergeable.
+		f.commitSeq = 0
+		for maseg := f.memAcct.FirstSegment(); maseg.Ok(); maseg = maseg.NextSegment() {
+			ma := maseg.ValuePtr()
+			if ma.wasteOrReleasing {
+				panic(fmt.Sprintf("found waste or releasing pages %v during pgalloc.MemoryFile.SaveTo()", maseg.Range()))
+			}
+			ma.commitSeq = 0
 		}
-		f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
-			bs := chunk.sliceAt(chunkFR)
-			pageSize := int(hostarch.PageSize)
-			for pgoff := 0; pgoff < len(bs); pgoff += pageSize {
-				pg := bs[pgoff : pgoff+pageSize]
-				off := chunkFR.Start + uint64(pgoff)
-				isZeroed := bytes.Equal(pg, zeroPage)
-				if isZeroed {
-					if !wasCommitted {
-						alreadyUncommittedBytes += uint64(hostarch.PageSize)
-						if decommitZeroPages {
-							decommitAddPage(off)
-						}
-					} else {
-						newUncommittedBytes += uint64(hostarch.PageSize)
+		f.memAcct.MergeAll()
+	} else {
+		// We only want to explicitly include pages containing non-zero bytes in
+		// the checkpoint, to reduce the size of the checkpoint and improve restore
+		// performance. Scan pages for non-zero bytes and ensure that they are
+		// marked known-committed.
+		//
+		// If async page saving is enabled, emit writes to the pages file during
+		// scanning, which is feasible since the pages metadata file and pages file
+		// are distinct. If async page saving is disabled, we can't do this since
+		// pages would be written to the state file before the metadata needed to
+		// determine where to load them to. (We could instead emit one memAcct
+		// segment at a time, immediately before the contents of the pages it
+		// represents. However, each call to state.Save() writes some overhead
+		// (header and type information), which would bloat the state file and slow
+		// down loading when the number of memAcct segments is large.)
+		timeScanStart := gohacks.Nanotime()
+		var (
+			allocatedBytes          uint64
+			alreadyCommittedBytes   uint64
+			newCommittedBytes       uint64
+			alreadyUncommittedBytes uint64
+			newUncommittedBytes     uint64
+			hostHoleBytes           uint64
+		)
+		asyncWritePages := func(fr memmap.FileRange) {}
+		if amfs != nil {
+			asyncWritePages = func(fr memmap.FileRange) {
+				amount := fr.Length()
+				queuedPageBytes += amount
+				amfs.pf.mu.Lock()
+				amfs.pf.unsaved.PushBack(apsRange{
+					amfs:      amfs,
+					FileRange: fr,
+				})
+				amfs.pf.saveOff += amount
+				amfs.pf.mu.Unlock()
+				amfs.pf.stStatus.Notify(apsSTPending)
+			}
+		}
+
+		// Reading an uncommitted page to determine if it is zero-filled will cause
+		// it to become committed. Thus, we need to decommit zero-filled pages that
+		// were not previously known to be committed to avoid increasing memory
+		// usage during scanning. Batch decommitment of transiently-committed pages
+		// to reduce host syscalls.
+		var (
+			decommitWarnOnce  sync.Once
+			decommitPendingFR memmap.FileRange
+			decommitCount     uint64
+		)
+		decommitNow := func(fr memmap.FileRange) {
+			decommitCount++
+			if err := f.decommitFile(fr); err != nil {
+				// This doesn't impact the correctness of saved memory, it just
+				// means that we're incrementally more likely to OOM. Complain, but
+				// don't abort saving.
+				decommitWarnOnce.Do(func() {
+					log.Warningf("Decommitting MemoryFile offsets %v while saving failed: %v", fr, err)
+				})
+			}
+		}
+		decommitAddPage := func(off uint64) {
+			// Invariants:
+			// (1) All of decommitPendingFR lies within a single huge page.
+			// (2) decommitPendingFR.End is hugepage-aligned iff
+			// decommitPendingFR.Length() == 0.
+			end := off + uint64(hostarch.PageSize)
+			if decommitPendingFR.End == off {
+				// Merge with the existing range. By invariants, the page {off,
+				// end} must be within the same huge page as the rest of
+				// decommitPendingFR.
+				decommitPendingFR.End = end
+			} else {
+				// Decommit the existing range and start a new one.
+				if decommitPendingFR.Length() != 0 {
+					decommitNow(decommitPendingFR)
+				}
+				decommitPendingFR = memmap.FileRange{off, end}
+			}
+			// Maintain invariants by decommitting if we've reached the end of the
+			// containing huge page.
+			if hostarch.IsHugePageAligned(end) {
+				decommitNow(decommitPendingFR)
+				decommitPendingFR = memmap.FileRange{}
+			}
+		}
+
+		// Batch updates to f.memAcct to reduce set mutation overhead.
+		//
+		// Invariant: If updatePendingFR.Length() != 0, all of updatePendingFR
+		// corresponds to a single segment in f.memAcct.
+		var (
+			updatePendingFR           memmap.FileRange
+			updatePendingWasCommitted bool
+			updatePendingNowCommitted bool
+		)
+		updateNow := func(maseg memAcctIterator, fr memmap.FileRange, wasCommitted, nowCommitted bool) memAcctIterator {
+			amount := fr.Length()
+			if amount == 0 {
+				return maseg
+			}
+			if wasCommitted != nowCommitted {
+				maseg = f.memAcct.Isolate(maseg, fr)
+				ma := maseg.ValuePtr()
+				if nowCommitted {
+					ma.knownCommitted = true
+					ma.commitSeq = 0
+					f.knownCommittedBytes += amount
+					if f.opts.MemoryAccounting == MemoryAccountingCommitted {
+						usage.MemoryAccounting.Inc(amount, ma.kind, ma.memCgID)
 					}
 				} else {
-					if !wasCommitted {
-						newCommittedBytes += uint64(hostarch.PageSize)
-					} else {
-						alreadyCommittedBytes += uint64(hostarch.PageSize)
+					ma.knownCommitted = false
+					ma.commitSeq = f.commitSeq
+					f.knownCommittedBytes -= amount
+					if f.opts.MemoryAccounting == MemoryAccountingCommitted {
+						usage.MemoryAccounting.Dec(amount, ma.kind, ma.memCgID)
 					}
 				}
-				maseg = updateAddRange(maseg, memmap.FileRange{Start: off, End: off + uint64(hostarch.PageSize)}, wasCommitted, !isZeroed)
+				maseg = f.memAcct.Unisolate(maseg)
 			}
-			// f.UpdateUsage() may be called concurrently with f.SaveTo();
-			// occasionally unlock f.mu to ensure that the former can promptly
-			// observe f.isSaving and return. Assume that maseg is not
-			// invalidated while f.mu is unlocked, since it should still be the
-			// case that nothing is concurrently trying to mutate f.
-			f.mu.Unlock()
-			f.mu.Lock()
-			return true
-		})
-	}
-	scanPossiblyCommittedRange := func(fr memmap.FileRange) error {
-		if dataSeeker == nil {
-			scanRange(fr, false /* wasCommitted */)
+			if nowCommitted {
+				asyncWritePages(fr)
+			}
+			return maseg
+		}
+		// Precondition: maseg.Range().IsSupersetOf(fr).
+		// Postcondition: The returned memAcctIterator.Range().IsSupersetOf(fr).
+		updateAddRange := func(maseg memAcctIterator, fr memmap.FileRange, wasCommitted, nowCommitted bool) memAcctIterator {
+			if updatePendingFR.End == fr.Start && updatePendingWasCommitted == wasCommitted && updatePendingNowCommitted == nowCommitted {
+				updatePendingFR.End = fr.End
+				return maseg
+			}
+			if updatePendingFR.Length() != 0 {
+				maseg = updateNow(maseg, updatePendingFR, updatePendingWasCommitted, updatePendingNowCommitted)
+				if maseg.End() == fr.Start {
+					maseg = maseg.NextSegment()
+				}
+			}
+			updatePendingFR = fr
+			updatePendingWasCommitted = wasCommitted
+			updatePendingNowCommitted = nowCommitted
+			return maseg
+		}
+		updateFlush := func(maseg memAcctIterator) memAcctIterator {
+			if updatePendingFR.Length() != 0 {
+				maseg = updateNow(maseg, updatePendingFR, updatePendingWasCommitted, updatePendingNowCommitted)
+			}
+			updatePendingFR = memmap.FileRange{}
+			return maseg
+		}
+
+		dataSeeker := f.newHostFileDataSeeker()
+		// With dataSeeker, every page scanned below is already committed on the
+		// host, so keeping committed zero pages in place does not raise memory
+		// usage.
+		decommitZeroPages := !opts.ExitAfterSaving || dataSeeker == nil
+		zeroPage := make([]byte, hostarch.PageSize)
+		// An f.updateUsageLocked() that is still in progress skips merging the
+		// segments it split in f.memAcct, since we hold an iterator into it
+		// across f.mu unlocks below.
+		f.memAcct.MergeAll()
+		// Reset f.commitSeq and memAcctInfo.commitSeq to 0 to make more segments
+		// in f.memAcct mergeable. This is safe because f.updateUsageLocked() is
+		// excluded by f.isSaving being set to true.
+		f.commitSeq = 0
+		maseg := f.memAcct.FirstSegment()
+		unscannedStart := uint64(0)
+		scanRange := func(fr memmap.FileRange, wasCommitted bool) {
+			if fr.Length() == 0 {
+				return
+			}
+			f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+				bs := chunk.sliceAt(chunkFR)
+				pageSize := int(hostarch.PageSize)
+				for pgoff := 0; pgoff < len(bs); pgoff += pageSize {
+					pg := bs[pgoff : pgoff+pageSize]
+					off := chunkFR.Start + uint64(pgoff)
+					isZeroed := bytes.Equal(pg, zeroPage)
+					if isZeroed {
+						if !wasCommitted {
+							alreadyUncommittedBytes += uint64(hostarch.PageSize)
+							if decommitZeroPages {
+								decommitAddPage(off)
+							}
+						} else {
+							newUncommittedBytes += uint64(hostarch.PageSize)
+						}
+					} else {
+						if !wasCommitted {
+							newCommittedBytes += uint64(hostarch.PageSize)
+						} else {
+							alreadyCommittedBytes += uint64(hostarch.PageSize)
+						}
+					}
+					maseg = updateAddRange(maseg, memmap.FileRange{Start: off, End: off + uint64(hostarch.PageSize)}, wasCommitted, !isZeroed)
+				}
+				// f.UpdateUsage() may be called concurrently with f.SaveTo();
+				// occasionally unlock f.mu to ensure that the former can promptly
+				// observe f.isSaving and return. Assume that maseg is not
+				// invalidated while f.mu is unlocked, since it should still be the
+				// case that nothing is concurrently trying to mutate f.
+				f.mu.Unlock()
+				f.mu.Lock()
+				return true
+			})
+		}
+		scanPossiblyCommittedRange := func(fr memmap.FileRange) error {
+			if opts.ZeroPagesScan == ZeroPagesScanNone {
+				if dataSeeker == nil {
+					newCommittedBytes += fr.Length()
+					maseg = updateAddRange(maseg, fr, false /* wasCommitted */, true /* nowCommitted */)
+					return nil
+				}
+				for fr.Length() != 0 {
+					data, err := dataSeeker.dataAtOrAfter(fr.Start)
+					if err != nil {
+						return err
+					}
+					hole := memmap.FileRange{fr.Start, min(data.Start, fr.End)}
+					if hole.Length() != 0 {
+						alreadyUncommittedBytes += hole.Length()
+						hostHoleBytes += hole.Length()
+						maseg = updateAddRange(maseg, hole, false /* wasCommitted */, false /* nowCommitted */)
+					}
+					dataFR := memmap.FileRange{hole.End, min(data.End, fr.End)}
+					if dataFR.Length() != 0 {
+						newCommittedBytes += dataFR.Length()
+						maseg = updateAddRange(maseg, dataFR, false /* wasCommitted */, true /* nowCommitted */)
+					}
+					fr.Start = dataFR.End
+				}
+				return nil
+			}
+			if dataSeeker == nil {
+				scanRange(fr, false /* wasCommitted */)
+				return nil
+			}
+			for fr.Length() != 0 {
+				data, err := dataSeeker.dataAtOrAfter(fr.Start)
+				if err != nil {
+					return err
+				}
+				hole := memmap.FileRange{fr.Start, min(data.Start, fr.End)}
+				if hole.Length() != 0 {
+					alreadyUncommittedBytes += hole.Length()
+					hostHoleBytes += hole.Length()
+					maseg = updateAddRange(maseg, hole, false /* wasCommitted */, false /* nowCommitted */)
+				}
+				dataFR := memmap.FileRange{hole.End, min(data.End, fr.End)}
+				scanRange(dataFR, false /* wasCommitted */)
+				fr.Start = dataFR.End
+			}
 			return nil
 		}
-		for fr.Length() != 0 {
-			data, err := dataSeeker.dataAtOrAfter(fr.Start)
-			if err != nil {
-				return err
+		var scanErr error
+		for maseg.Ok() {
+			ma := maseg.ValuePtr()
+			if ma.wasteOrReleasing {
+				// This shouldn't be possible since we waited for memory release
+				// above, and f shouldn't be mutated during saving.
+				panic(fmt.Sprintf("found waste or releasing pages %v during pgalloc.MemoryFile.SaveTo()", maseg.Range()))
 			}
-			hole := memmap.FileRange{fr.Start, min(data.Start, fr.End)}
-			if hole.Length() != 0 {
-				alreadyUncommittedBytes += hole.Length()
-				hostHoleBytes += hole.Length()
-				maseg = updateAddRange(maseg, hole, false /* wasCommitted */, false /* nowCommitted */)
+			fr := maseg.Range()
+			if fr.Start < unscannedStart {
+				fr.Start = unscannedStart
 			}
-			dataFR := memmap.FileRange{hole.End, min(data.End, fr.End)}
-			scanRange(dataFR, false /* wasCommitted */)
-			fr.Start = dataFR.End
+			unscannedStart = fr.End
+			ma.commitSeq = 0
+			wasCommitted := ma.knownCommitted
+			if wasCommitted {
+				// Lower-layer pages always have knownCommitted == false, so fr
+				// lies entirely in the upper layer.
+				allocatedBytes += fr.Length()
+				switch {
+				case scanErr != nil:
+					// Keep resetting commitSeq; the save fails below.
+				case opts.ZeroPagesScan != ZeroPagesScanAll:
+					alreadyCommittedBytes += fr.Length()
+					maseg = updateAddRange(maseg, fr, true /* wasCommitted */, true /* nowCommitted */)
+				default:
+					scanRange(fr, true /* wasCommitted */)
+				}
+				maseg = updateFlush(maseg)
+			} else {
+				f.forEachUpperSubrangeLocked(fr, func(upperFR memmap.FileRange) {
+					for maseg.Ok() && maseg.End() <= upperFR.Start {
+						maseg.ValuePtr().commitSeq = 0
+						maseg = maseg.NextSegment()
+					}
+					allocatedBytes += upperFR.Length()
+					if scanErr == nil {
+						scanErr = scanPossiblyCommittedRange(upperFR)
+					}
+					// We need to flush batched updates to f.memAcct whenever
+					// potentially reaching the end of a segment or upper-layer
+					// subrange, in order to maintain the invariant that
+					// updatePendingFR corresponds to a single segment.
+					maseg = updateFlush(maseg)
+				})
+			}
+			// Advance past any subranges within unscannedStart; maseg might
+			// already include offsets beyond unscannedStart if it was merged with
+			// a successor segment.
+			for maseg.Ok() && maseg.End() <= unscannedStart {
+				maseg.ValuePtr().commitSeq = 0
+				maseg = maseg.NextSegment()
+			}
 		}
-		return nil
-	}
-	var scanErr error
-	for maseg.Ok() {
-		ma := maseg.ValuePtr()
-		if ma.wasteOrReleasing {
-			// This shouldn't be possible since we waited for memory release
-			// above, and f shouldn't be mutated during saving.
-			panic(fmt.Sprintf("found waste or releasing pages %v during pgalloc.MemoryFile.SaveTo()", maseg.Range()))
+		if decommitPendingFR.Length() != 0 {
+			decommitNow(decommitPendingFR)
+			decommitPendingFR = memmap.FileRange{}
 		}
-		fr := maseg.Range()
-		if fr.Start < unscannedStart {
-			fr.Start = unscannedStart
+		if scanErr != nil {
+			return fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", scanErr)
 		}
-		unscannedStart = fr.End
-		allocatedBytes += fr.Length()
-		ma.commitSeq = 0
-		wasCommitted := ma.knownCommitted
-		switch {
-		case scanErr != nil:
-			// Keep resetting commitSeq above; the save fails below.
-		case wasCommitted && !opts.ExcludeCommittedZeroPages:
-			alreadyCommittedBytes += fr.Length()
-			maseg = updateAddRange(maseg, fr, true /* wasCommitted */, true /* nowCommitted */)
-		case wasCommitted:
-			scanRange(fr, true /* wasCommitted */)
-		default:
-			scanErr = scanPossiblyCommittedRange(fr)
-		}
-		// We need to flush batched updates to f.memAcct whenever potentially
-		// reaching the end of a segment, in order to maintain the invariant
-		// that updatePendingFR corresponds to a single segment.
-		maseg = updateFlush(maseg)
-		// maseg might already include offsets beyond unscannedStart if it was
-		// merged with a successor segment.
-		if maseg.End() == unscannedStart {
-			maseg = maseg.NextSegment()
-		}
-	}
-	if decommitPendingFR.Length() != 0 {
-		decommitNow(decommitPendingFR)
-		decommitPendingFR = memmap.FileRange{}
-	}
-	if scanErr != nil {
-		return fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", scanErr)
-	}
 
-	durScan := time.Duration(gohacks.Nanotime() - timeScanStart)
-	log.Infof("MemoryFile(%p): save scanning took %s for %d allocated bytes: %d bytes of zero pages (%d bytes expected including %d bytes of host holes, decommitted in %d syscalls, + %d bytes new), %d bytes of non-zero pages (%d bytes expected + %d bytes new); ExcludeCommittedZeroPages=%v ExitAfterSaving=%v",
-		f,
-		durScan,
-		allocatedBytes,
-		alreadyUncommittedBytes+newUncommittedBytes,
-		alreadyUncommittedBytes,
-		hostHoleBytes,
-		decommitCount,
-		newUncommittedBytes,
-		alreadyCommittedBytes+newCommittedBytes,
-		alreadyCommittedBytes,
-		newCommittedBytes,
-		opts.ExcludeCommittedZeroPages,
-		opts.ExitAfterSaving)
+		durScan := time.Duration(gohacks.Nanotime() - timeScanStart)
+		log.Infof("MemoryFile(%p): save scanning took %s for %d allocated upper-layer bytes: %d bytes of zero pages (%d bytes expected including %d bytes of host holes, decommitted in %d syscalls, + %d bytes new), %d bytes of non-zero pages (%d bytes expected + %d bytes new); ZeroPagesScan=%v ExitAfterSaving=%v",
+			f,
+			durScan,
+			allocatedBytes,
+			alreadyUncommittedBytes+newUncommittedBytes,
+			alreadyUncommittedBytes,
+			hostHoleBytes,
+			decommitCount,
+			newUncommittedBytes,
+			alreadyCommittedBytes+newCommittedBytes,
+			alreadyCommittedBytes,
+			newCommittedBytes,
+			opts.ZeroPagesScan,
+			opts.ExitAfterSaving)
+	}
 
 	// Save metadata.
 	timeMetadataStart := gohacks.Nanotime()
@@ -538,7 +835,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		// PagesFileOffset used to restore every subsequent MemoryFile.
 		return fmt.Errorf("async page save queued %d bytes, but metadata describes %d bytes", queuedPageBytes, f.knownCommittedBytes)
 	}
-	pb := f.exportMetadataProto()
+	upperLayerID := rand.UUID()
+	pb := f.exportMetadataProto(upperLayerID)
+	f.lastSavedLayers = slices.Clone(pb.Layers)
 	data, err := proto.Marshal(pb)
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
@@ -553,8 +852,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	}
 	log.Infof("MemoryFile(%p): saved metadata in %s", f, time.Duration(gohacks.Nanotime()-timeMetadataStart))
 
-	if amfs == nil {
-		// Save committed pages.
+	if opts.PageStorage == PageStorageInline {
+		// Save committed upper-layer pages. Lower-layer pages always have
+		// knownCommitted == false.
 		ww := wire.Writer{Writer: w}
 		timePagesStart := gohacks.Nanotime()
 		bytesSaved := uint64(0)
@@ -584,7 +884,276 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		log.Infof("MemoryFile(%p): saved pages in %s (%d bytes, %.3f MB/s)", f, durPages, bytesSaved, float64(bytesSaved)*1e-6/durPages.Seconds())
 	}
 
+	if opts.PageStorage == PageStorageManual && opts.ExitAfterSaving {
+		f.preserveUpperOnExit.Store(true)
+	}
+
 	return nil
+}
+
+// PushUpperLayerTarget identifies a MemoryFile and the layer ID to assign to
+// its current upper layer in PushUpperLayers.
+type PushUpperLayerTarget struct {
+	MemoryFile   *MemoryFile
+	LowerLayerID string
+}
+
+// PushUpperLayers atomically converts each target MemoryFile's current upper
+// layer into a new immutable lower layer and opens a new empty upper layer
+// file via its newUpperLayerFile factory. If preparing any target fails, all
+// previously prepared targets are rolled back and no MemoryFile is transitioned
+// to a new upper layer.
+//
+// Preconditions:
+//   - None of the target MemoryFiles are concurrently being mutated (e.g.
+//     kernel is paused and quiesced).
+//   - Targets must contain distinct MemoryFiles.
+func PushUpperLayers(targets []PushUpperLayerTarget) error {
+	seen := make(map[*MemoryFile]struct{}, len(targets))
+	for _, t := range targets {
+		if t.MemoryFile == nil {
+			return fmt.Errorf("nil MemoryFile in PushUpperLayers")
+		}
+		if _, dup := seen[t.MemoryFile]; dup {
+			return fmt.Errorf("duplicate MemoryFile %q in PushUpperLayers", t.MemoryFile.opts.ResourceID)
+		}
+		seen[t.MemoryFile] = struct{}{}
+	}
+	prepared := make([]*preparedUpperLayer, 0, len(targets))
+	for _, t := range targets {
+		p, err := t.MemoryFile.preparePushUpperLayer(t.LowerLayerID)
+		if err != nil {
+			for i := len(prepared) - 1; i >= 0; i-- {
+				prepared[i].abort()
+			}
+			return err
+		}
+		prepared = append(prepared, p)
+	}
+	for _, p := range prepared {
+		p.commit()
+	}
+	return nil
+}
+
+// PushUpperLayer converts f's current upper layer into a new immutable lower
+// layer with ID lowerLayerID and opens a new empty upper layer file via
+// f.newUpperLayerFile.
+//
+// Preconditions:
+//   - f is not concurrently being mutated (e.g. kernel is paused and quiesced).
+//
+// +checklocksexclude:f.copyUpMu
+// +checklocksexclude:f.mu
+func (f *MemoryFile) PushUpperLayer(lowerLayerID string) error {
+	return PushUpperLayers([]PushUpperLayerTarget{{
+		MemoryFile:   f,
+		LowerLayerID: lowerLayerID,
+	}})
+}
+
+type preparedUpperLayer struct {
+	f             *MemoryFile
+	lowerLayerID  string
+	newFile       *os.File
+	newMapStart   uintptr
+	fileSize      uint64
+	upperMappings []fileMappingRange
+}
+
+// +checklocksexclude:f.copyUpMu
+// +checklocksexclude:f.mu
+func (f *MemoryFile) preparePushUpperLayer(lowerLayerID string) (*preparedUpperLayer, error) {
+	if lowerLayerID == "" {
+		return nil, fmt.Errorf("lowerLayerID must be non-empty")
+	}
+	if f.opts.MemoryAccounting == MemoryAccountingCommitted {
+		return nil, fmt.Errorf("cannot push upper layer when MemoryAccounting is MemoryAccountingCommitted")
+	}
+	if f.newUpperLayerFile == nil {
+		return nil, fmt.Errorf("MemoryFile has no upper layer file factory")
+	}
+	if err := f.AwaitLoadAll(); err != nil {
+		return nil, fmt.Errorf("previous async page loading failed: %w", err)
+	}
+
+	f.copyUpMu.Lock()
+	defer f.copyUpMu.Unlock()
+
+	f.mu.Lock()
+	for f.haveWaste {
+		f.mu.Unlock()
+		runtime.Gosched()
+		f.mu.Lock()
+	}
+	if f.isSaving {
+		f.mu.Unlock()
+		return nil, fmt.Errorf("cannot push upper layer while SaveTo is in progress")
+	}
+	if f.pagePins > 0 {
+		pins := f.pagePins
+		f.mu.Unlock()
+		return nil, fmt.Errorf("cannot switch MemoryFile to a new upper layer while %d pages are pinned", pins)
+	}
+	for _, ll := range f.lowers {
+		if slices.Contains(ll.ids, lowerLayerID) {
+			f.mu.Unlock()
+			return nil, fmt.Errorf("duplicate lower layer ID %q", lowerLayerID)
+		}
+	}
+
+	newFile, err := f.newUpperLayerFile(f.opts.ResourceID, f.nextLayer)
+	if err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
+	if err := newFile.Truncate(0); err != nil {
+		f.mu.Unlock()
+		_ = newFile.Close()
+		return nil, err
+	}
+	if !f.opts.DisableIMAWorkAround {
+		hostmm.IMAWorkAroundForMemFile(newFile.Fd())
+	}
+
+	oldChunks := f.chunksLoad()
+	fileSize := uint64(len(oldChunks)) * chunkSize
+	var newMapStart uintptr
+	if fileSize != 0 {
+		if err := newFile.Truncate(int64(fileSize)); err != nil {
+			f.mu.Unlock()
+			_ = newFile.Close()
+			return nil, err
+		}
+		m, _, errno := unix.Syscall6(
+			unix.SYS_MMAP,
+			0,
+			uintptr(fileSize),
+			unix.PROT_READ|unix.PROT_WRITE,
+			unix.MAP_SHARED,
+			newFile.Fd(),
+			0)
+		if errno != 0 {
+			f.mu.Unlock()
+			_ = newFile.Close()
+			return nil, errno
+		}
+		newMapStart = m
+		for i := range oldChunks {
+			f.madviseChunkMapping(newMapStart+uintptr(i)*chunkSize, chunkSize, oldChunks[i].huge)
+		}
+	}
+
+	// Mark existing mappings of upper-layer pages read-only before switching
+	// layers. Pages already in lower layers are already read-only and must not
+	// be passed to EndFileMappingReadOnly on rollback.
+	var upperRanges []memmap.FileRange
+	for _, unfree := range []*unfreeSet{&f.unfreeSmall, &f.unfreeHuge} {
+		for s := unfree.FirstSegment(); s.Ok(); s = s.NextSegment() {
+			uf := s.ValuePtr()
+			if uf.refs > 0 && uf.lower < 0 {
+				upperRanges = append(upperRanges, s.Range())
+			}
+		}
+	}
+	slices.SortFunc(upperRanges, func(a, b memmap.FileRange) int {
+		if a.Start < b.Start {
+			return -1
+		}
+		if a.Start > b.Start {
+			return 1
+		}
+		return 0
+	})
+	upperMappings := f.collectFileMappingsLocked(upperRanges)
+	f.mu.Unlock()
+
+	for i, m := range upperMappings {
+		if err := m.fms.BeginFileMappingReadOnly(m.mr, f, m.fr); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				upperMappings[j].fms.EndFileMappingReadOnly(upperMappings[j].mr, f, upperMappings[j].fr)
+			}
+			if newMapStart != 0 {
+				unix.Syscall(unix.SYS_MUNMAP, newMapStart, uintptr(fileSize), 0)
+			}
+			_ = newFile.Close()
+			return nil, err
+		}
+	}
+
+	return &preparedUpperLayer{
+		f:             f,
+		lowerLayerID:  lowerLayerID,
+		newFile:       newFile,
+		newMapStart:   newMapStart,
+		fileSize:      fileSize,
+		upperMappings: upperMappings,
+	}, nil
+}
+
+func (p *preparedUpperLayer) abort() {
+	p.f.copyUpMu.Lock()
+	defer p.f.copyUpMu.Unlock()
+	for j := len(p.upperMappings) - 1; j >= 0; j-- {
+		p.upperMappings[j].fms.EndFileMappingReadOnly(p.upperMappings[j].mr, p.f, p.upperMappings[j].fr)
+	}
+	if p.newMapStart != 0 {
+		unix.Syscall(unix.SYS_MUNMAP, p.newMapStart, uintptr(p.fileSize), 0)
+	}
+	_ = p.newFile.Close()
+}
+
+func (p *preparedUpperLayer) commit() {
+	f := p.f
+	f.copyUpMu.Lock()
+	defer f.copyUpMu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	oldChunks := f.chunksLoad()
+	newLowerIdx := len(f.lowers)
+	newChunks := make([]chunkInfo, len(oldChunks))
+	for i := range oldChunks {
+		if oldChunks[i].mapping != 0 {
+			if _, _, errno := unix.Syscall(unix.SYS_MPROTECT, oldChunks[i].mapping, chunkSize, unix.PROT_READ); errno != 0 {
+				log.Warningf("Failed to mprotect old upper-layer mapping %#x for chunk %d: %v", oldChunks[i].mapping, i, errno)
+			}
+		}
+		lowerMappings := make([]uintptr, newLowerIdx+1)
+		copy(lowerMappings, oldChunks[i].lowerMappings)
+		lowerMappings[newLowerIdx] = oldChunks[i].mapping
+		newChunks[i] = chunkInfo{
+			mapping:       p.newMapStart + uintptr(i)*chunkSize,
+			lowerMappings: lowerMappings,
+			huge:          oldChunks[i].huge,
+		}
+	}
+	f.chunks.Store(&newChunks)
+
+	f.lowers = append(f.lowers, lowerLayer{
+		ids:  []string{p.lowerLayerID},
+		file: f.file,
+	})
+	f.haveLowers = true
+	f.file = p.newFile
+	f.nextLayer++
+
+	for _, unfree := range []*unfreeSet{&f.unfreeSmall, &f.unfreeHuge} {
+		for s := unfree.FirstSegment(); s.Ok(); s = s.NextSegment() {
+			uf := s.ValuePtr()
+			if uf.refs > 0 && uf.lower < 0 {
+				uf.lower = newLowerIdx
+			}
+		}
+		unfree.MergeAll()
+	}
+	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
+		ma := s.ValuePtr()
+		ma.knownCommitted = false
+		ma.commitSeq = 0
+	}
+	f.memAcct.MergeAll()
+	f.knownCommittedBytes = 0
 }
 
 // hostFileDataSeeker iterates over the data ranges of a MemoryFile's backing
@@ -1123,10 +1692,23 @@ func (apfs *AsyncPagesFileSave) main() {
 
 // LoadOpts provides options to MemoryFile.LoadFrom().
 type LoadOpts struct {
-	// If PagesFile is not nil, then page contents will be read from PagesFile,
-	// starting at offset PagesFileOffset, rather than from r. After LoadFrom
-	// returns, PagesFileOffset will be updated to the offset of the first byte
-	// in PagesFile after this MemoryFile's contents.
+	// PageStorage indicates where the upper layer's contents are stored.
+	PageStorage PageStorageMode
+
+	// If ReuseUpper is false, then a new layer will be used as the MemoryFile's
+	// upper layer. If ReuseUpper is true, then PageStorage must be
+	// PageStorageManual, and Layers[len(Layers)-1] (which must be writable)
+	// will be used as the MemoryFile's upper layer.
+	ReuseUpper bool
+
+	// Layers are the restored layers of the MemoryFile. If LoadFrom succeeds,
+	// ownership of all LoadLayer.File files is transferred to the MemoryFile.
+	Layers []LoadLayer
+
+	// If PageStorage is PageStorageDensePagesFile, then page contents will be
+	// read from PagesFile, starting at offset PagesFileOffset, rather than from
+	// r. After LoadFrom returns, PagesFileOffset will be updated to the offset
+	// of the first byte in PagesFile after this MemoryFile's contents.
 	//
 	// Reading from PagesFile may continue after LoadFrom returns. If
 	// DoneCallback is not nil, it will be called when reading for this
@@ -1145,16 +1727,62 @@ type LoadOpts struct {
 	Timeline *timing.Timeline
 }
 
+// LoadLayer describes a layer file passed to LoadOpts.Layers.
+type LoadLayer struct {
+	// IDs are the layer IDs for the layers backed by this file. If multiple
+	// layers are given, they must be consecutive in the restored snapshot.
+	IDs []string
+
+	// File is the layer's backing file.
+	File *os.File
+}
+
 // LoadFrom loads MemoryFile state from the given stream.
 func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) (err error) {
 	mfTimeline := opts.Timeline.Fork(fmt.Sprintf("mf:%p", f)).Lease()
 	defer mfTimeline.End()
 
 	defer func() {
+		if err != nil {
+			f.mu.Lock()
+			for _, l := range opts.Layers {
+				if l.File == nil || l.File == f.file {
+					continue
+				}
+				owned := false
+				for i := range f.lowers {
+					if f.lowers[i].file == l.File {
+						owned = true
+						break
+					}
+				}
+				if !owned {
+					_ = l.File.Close()
+				}
+			}
+			f.mu.Unlock()
+		}
 		if opts.DoneCallback != nil {
 			opts.DoneCallback(err)
 		}
 	}()
+
+	switch opts.PageStorage {
+	case PageStorageInline:
+		if opts.PagesFile != nil {
+			return fmt.Errorf("LoadOpts.PagesFile must be nil when PageStorage is PageStorageInline")
+		}
+	case PageStorageDensePagesFile:
+		if opts.PagesFile == nil {
+			return fmt.Errorf("LoadOpts.PagesFile must be non-nil when PageStorage is PageStorageDensePagesFile")
+		}
+	case PageStorageManual:
+		if opts.PagesFile != nil {
+			return fmt.Errorf("LoadOpts.PagesFile must be nil when PageStorage is PageStorageManual")
+		}
+	default:
+		return fmt.Errorf("invalid LoadOpts.PageStorage: %v", opts.PageStorage)
+	}
 
 	// Load metadata.
 	timeMetadataStart := gohacks.Nanotime()
@@ -1171,18 +1799,128 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	if err := proto.Unmarshal(data, &pb); err != nil {
 		return fmt.Errorf("failed to unmarshal metadata: %w", err)
 	}
-	if err := f.importMetadataProto(&pb); err != nil {
+
+	f.mu.Lock()
+	lowers, reusedUpperFile, err := f.importMetadataProto(&pb, opts)
+	if err != nil {
+		f.mu.Unlock()
 		return fmt.Errorf("failed to import metadata: %w", err)
 	}
-	chunks := f.chunksLoad()
-	mfTimeline.Reached("metadata loaded")
-	log.Infof("MemoryFile(%p): loaded metadata in %s", f, time.Duration(gohacks.Nanotime()-timeMetadataStart))
-
-	fileSize := uint64(len(chunks)) * chunkSize
-	if err := f.file.Truncate(int64(fileSize)); err != nil {
-		return fmt.Errorf("failed to truncate MemoryFile: %w", err)
+	if reusedUpperFile != nil {
+		if f.file != nil && f.file != reusedUpperFile {
+			_ = f.file.Close()
+		}
+		f.file = reusedUpperFile
+		f.nextLayer = len(pb.Layers)
+	} else {
+		targetLayer := 0
+		if opts.PageStorage == PageStorageManual {
+			targetLayer = len(pb.Layers)
+		} else if len(pb.Layers) > 0 {
+			targetLayer = len(pb.Layers) - 1
+		}
+		if f.file == nil {
+			if f.newUpperLayerFile == nil {
+				f.mu.Unlock()
+				return fmt.Errorf("MemoryFile has no upper layer file factory")
+			}
+			uFile, err := f.newUpperLayerFile(f.opts.ResourceID, targetLayer)
+			if err != nil {
+				f.mu.Unlock()
+				return fmt.Errorf("failed to create upper layer file: %w", err)
+			}
+			if err := uFile.Truncate(0); err != nil {
+				_ = uFile.Close()
+				f.mu.Unlock()
+				return fmt.Errorf("failed to truncate new upper layer file: %w", err)
+			}
+			if !f.opts.DisableIMAWorkAround {
+				hostmm.IMAWorkAroundForMemFile(uFile.Fd())
+			}
+			f.file = uFile
+		} else {
+			if err := f.file.Truncate(0); err != nil {
+				f.mu.Unlock()
+				return fmt.Errorf("failed to truncate existing upper layer file: %w", err)
+			}
+		}
+		f.nextLayer = targetLayer + 1
 	}
-	// Obtain chunk mappings, then madvise them concurrently with loading data.
+
+	chunks := f.chunksLoad()
+	fileSize := uint64(len(chunks)) * chunkSize
+	if opts.ReuseUpper {
+		var stat unix.Stat_t
+		if err := unix.Fstat(int(f.file.Fd()), &stat); err != nil {
+			f.mu.Unlock()
+			return fmt.Errorf("failed to stat reused upper layer file: %w", err)
+		}
+		if uint64(stat.Size) < fileSize {
+			if err := f.file.Truncate(int64(fileSize)); err != nil {
+				f.mu.Unlock()
+				return fmt.Errorf("failed to extend reused upper layer file: %w", err)
+			}
+		}
+	} else {
+		if err := f.file.Truncate(int64(fileSize)); err != nil {
+			f.mu.Unlock()
+			return fmt.Errorf("failed to truncate MemoryFile: %w", err)
+		}
+	}
+
+	// Map lower layer files read-only.
+	unmapLowerChunksOnErr := func(upTo int) {
+		for li := 0; li < upTo; li++ {
+			for i := range chunks {
+				if lm := chunks[i].lowerMappings[li]; lm != 0 {
+					unix.Syscall(unix.SYS_MUNMAP, lm, chunkSize, 0)
+					chunks[i].lowerMappings[li] = 0
+				}
+			}
+		}
+	}
+	for li, ll := range lowers {
+		var stat unix.Stat_t
+		if err := unix.Fstat(int(ll.file.Fd()), &stat); err != nil {
+			unmapLowerChunksOnErr(li)
+			f.mu.Unlock()
+			return fmt.Errorf("failed to stat lower layer %d: %w", li, err)
+		}
+		lowerFileSize := uint64(stat.Size)
+		for _, unfree := range []*unfreeSet{&f.unfreeSmall, &f.unfreeHuge} {
+			for s := unfree.FirstSegment(); s.Ok(); s = s.NextSegment() {
+				if uf := s.ValuePtr(); uf.refs > 0 && uf.lower == li && s.End() > lowerFileSize {
+					unmapLowerChunksOnErr(li)
+					f.mu.Unlock()
+					return fmt.Errorf("lower layer %d (size %#x) is smaller than referenced range %v", li, lowerFileSize, s.Range())
+				}
+			}
+		}
+		if len(chunks) != 0 && lowerFileSize != 0 {
+			numLowerChunks := min(uint64(len(chunks)), (lowerFileSize+chunkMask)/chunkSize)
+			lowerMapSize := numLowerChunks * chunkSize
+			m, _, errno := unix.Syscall6(
+				unix.SYS_MMAP,
+				0,
+				uintptr(lowerMapSize),
+				unix.PROT_READ,
+				unix.MAP_SHARED,
+				ll.file.Fd(),
+				0)
+			if errno != 0 {
+				unmapLowerChunksOnErr(li)
+				f.mu.Unlock()
+				return fmt.Errorf("failed to mmap lower layer %d: %w", li, errno)
+			}
+			for i := uint64(0); i < numLowerChunks; i++ {
+				chunks[i].lowerMappings[li] = m + uintptr(i)*chunkSize
+				f.madviseChunkMapping(chunks[i].lowerMappings[li], chunkSize, chunks[i].huge)
+			}
+		}
+	}
+
+	// Obtain upper-layer chunk mappings, then madvise them concurrently with
+	// loading data.
 	var (
 		madviseEnd  atomicbitops.Uint64
 		madviseChan = make(chan struct{}, 1)
@@ -1198,6 +1936,8 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			f.file.Fd(),
 			0)
 		if errno != 0 {
+			unmapLowerChunksOnErr(len(lowers))
+			f.mu.Unlock()
 			return fmt.Errorf("failed to mmap MemoryFile: %w", errno)
 		}
 		mfTimeline.Reached("mmaped chunks")
@@ -1222,10 +1962,38 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	}
 	defer madviseWG.Wait()
 
+	f.lowers = lowers
+	f.haveLowers = len(lowers) != 0
+	f.metadataLoaded = true
+
+	var preMappings []fileMappingRange
+	if f.haveLowers && !f.fileMappings.IsEmpty() {
+		var lowerFRs []memmap.FileRange
+		f.forEachUsedLayerRangeLocked(memmap.FileRange{Start: 0, End: fileSize}, func(segFR memmap.FileRange, lower int) bool {
+			if lower >= 0 {
+				lowerFRs = append(lowerFRs, segFR)
+			}
+			return true
+		})
+		if len(lowerFRs) != 0 {
+			preMappings = f.collectFileMappingsLocked(lowerFRs)
+		}
+	}
+	f.mu.Unlock()
+
+	for _, m := range preMappings {
+		if err := m.fms.BeginFileMappingReadOnly(m.mr, f, m.fr); err != nil {
+			return fmt.Errorf("failed to mark restored mapping read-only: %w", err)
+		}
+	}
+
+	mfTimeline.Reached("metadata loaded")
+	log.Infof("MemoryFile(%p): loaded metadata in %s", f, time.Duration(gohacks.Nanotime()-timeMetadataStart))
+
 	// Register this MemoryFile with async page loading if a pages file has
 	// been provided.
 	var amfl *asyncMemoryFileLoad
-	if opts.PagesFile != nil {
+	if opts.PageStorage == PageStorageDensePagesFile {
 		var df stateio.DestinationFile
 		if opts.PagesFile.ar.NeedRegisterDestinationFD() {
 			var err error
@@ -1275,76 +2043,87 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 		}()
 	}
 
-	// Load committed pages and reconstruct memory accounting state.
+	// Load committed upper-layer pages and reconstruct memory accounting state.
+	// Lower-layer pages always have knownCommitted == false.
 	wr := wire.Reader{Reader: r}
 	timePagesStart := gohacks.Nanotime()
 	minUnloadedInit := false
+	upperCommittedBytes := uint64(0)
 	for maseg := f.memAcct.FirstSegment(); maseg.Ok(); maseg = maseg.NextSegment() {
-		if !maseg.ValuePtr().knownCommitted {
+		ma := maseg.ValuePtr()
+		maFR := maseg.Range()
+		amount := maFR.Length()
+		if !ma.knownCommitted {
 			if f.opts.MemoryAccounting == MemoryAccountingAllocated {
-				usage.MemoryAccounting.Inc(maseg.Range().Length(), maseg.ValuePtr().kind, maseg.ValuePtr().memCgID)
+				usage.MemoryAccounting.Inc(amount, ma.kind, ma.memCgID)
 			}
 			continue
 		}
-		maFR := maseg.Range()
-		amount := maFR.Length()
-		// Wait for all chunks spanned by this segment to be madvised.
-		for madviseEnd.Load() < maFR.End {
-			<-madviseChan
-		}
-		if amfl != nil {
-			// Record where to read data.
-			if !minUnloadedInit {
-				minUnloadedInit = true
-				amfl.minUnloaded.Store(maFR.Start)
+		if opts.PageStorage != PageStorageManual {
+			// Wait for all chunks spanned by this segment to be madvised.
+			for madviseEnd.Load() < maFR.End {
+				<-madviseChan
 			}
-			amfl.pf.mu.Lock()
-			amfl.unloaded.InsertRange(maFR, aplUnloadedInfo{
-				off: opts.PagesFileOffset,
-			})
-			amfl.pf.mu.Unlock()
-			opts.PagesFileOffset += amount
-			amfl.pf.lfStatus.Notify(aplLFPending)
-		} else {
-			// Verify header.
-			length, object, err := state.ReadHeader(&wr)
-			if err != nil {
-				return fmt.Errorf("failed to read header: %w", err)
-			}
-			if object {
-				// Not expected.
-				return fmt.Errorf("unexpected object")
-			}
-			if length != amount {
-				// Size mismatch.
-				return fmt.Errorf("mismatched segment: expected %d, got %d", amount, length)
-			}
-			// Read data.
-			var ioErr error
-			f.forEachMappingSlice(maFR, func(s []byte) {
-				if ioErr != nil {
-					return
+			if amfl != nil {
+				// Record where to read data.
+				if !minUnloadedInit {
+					minUnloadedInit = true
+					amfl.minUnloaded.Store(maFR.Start)
 				}
-				_, ioErr = io.ReadFull(r, s)
-			})
-			if ioErr != nil {
-				return fmt.Errorf("failed to read pages: %w", ioErr)
+				amfl.pf.mu.Lock()
+				amfl.unloaded.InsertRange(maFR, aplUnloadedInfo{
+					off: opts.PagesFileOffset,
+				})
+				amfl.pf.mu.Unlock()
+				opts.PagesFileOffset += amount
+				amfl.pf.lfStatus.Notify(aplLFPending)
+			} else {
+				// Verify header.
+				length, object, err := state.ReadHeader(&wr)
+				if err != nil {
+					return fmt.Errorf("failed to read header: %w", err)
+				}
+				if object {
+					// Not expected.
+					return fmt.Errorf("unexpected object")
+				}
+				if length != amount {
+					// Size mismatch.
+					return fmt.Errorf("mismatched segment: expected %d, got %d", amount, length)
+				}
+				// Read data.
+				var ioErr error
+				f.forEachMappingSlice(maFR, func(s []byte) {
+					if ioErr != nil {
+						return
+					}
+					_, ioErr = io.ReadFull(r, s)
+				})
+				if ioErr != nil {
+					return fmt.Errorf("failed to read pages: %w", ioErr)
+				}
 			}
 		}
 
-		// Update accounting for restored pages. We need to do this here since
-		// these segments are marked as "known committed", and will be skipped
-		// over on accounting scans.
-		f.knownCommittedBytes += amount
+		// Update accounting for restored upper-layer pages. We need to do this
+		// here since these segments are marked as "known committed", and will
+		// be skipped over on accounting scans.
+		upperCommittedBytes += amount
 		if f.opts.MemoryAccounting != MemoryAccountingDisabled {
-			usage.MemoryAccounting.Inc(amount, maseg.ValuePtr().kind, maseg.ValuePtr().memCgID)
+			usage.MemoryAccounting.Inc(amount, ma.kind, ma.memCgID)
 		}
 	}
+	f.mu.Lock()
+	f.knownCommittedBytes = upperCommittedBytes
+	f.mu.Unlock()
+
 	durPages := time.Duration(gohacks.Nanotime() - timePagesStart)
 	if amfl != nil {
-		log.Infof("MemoryFile(%p): loaded page file offsets in %s; async loading %d bytes", f, durPages, f.knownCommittedBytes)
+		log.Infof("MemoryFile(%p): loaded page file offsets in %s; async loading %d bytes", f, durPages, upperCommittedBytes)
+	} else if opts.PageStorage != PageStorageManual {
+		log.Infof("MemoryFile(%p): loaded pages in %s (%d bytes, %.3f MB/s)", f, durPages, upperCommittedBytes, float64(upperCommittedBytes)*1e-6/durPages.Seconds())
 	} else {
-		log.Infof("MemoryFile(%p): loaded pages in %s (%d bytes, %.3f MB/s)", f, durPages, f.knownCommittedBytes, float64(f.knownCommittedBytes)*1e-6/durPages.Seconds())
+		log.Infof("MemoryFile(%p): restored manual page storage in %s (%d upper committed bytes, %d lower layers)", f, durPages, upperCommittedBytes, len(lowers))
 	}
 
 	return nil

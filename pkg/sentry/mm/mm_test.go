@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -739,7 +740,9 @@ func testMemoryManagerWithExhaustibleMemory(ctx context.Context, t *testing.T) (
 		t.Fatalf("CreateMemFD got err %v want nil", err)
 	}
 	memfile := os.NewFile(uintptr(memfd), name)
-	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
+	mf, err := pgalloc.NewMemoryFile(func(_ checkpoint.ResourceID, _ int) (*os.File, error) {
+		return memfile, nil
+	}, pgalloc.MemoryFileOpts{
 		MemoryAccounting: pgalloc.MemoryAccountingDisabled,
 	})
 	if err != nil {
@@ -1145,16 +1148,16 @@ func (g *gatedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
-	memfd, err := memutil.CreateMemFD("mm-test-memory", 0)
-	if err != nil {
-		t.Fatalf("CreateMemFD: got err %v, want nil", err)
-	}
-	memfile := os.NewFile(uintptr(memfd), "mm-test-memory")
-	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
+	mf, err := pgalloc.NewMemoryFile(func(_ checkpoint.ResourceID, _ int) (*os.File, error) {
+		memfd, err := memutil.CreateMemFD("mm-test-memory", 0)
+		if err != nil {
+			return nil, err
+		}
+		return os.NewFile(uintptr(memfd), "mm-test-memory"), nil
+	}, pgalloc.MemoryFileOpts{
 		MemoryAccounting: pgalloc.MemoryAccountingDisabled,
 	})
 	if err != nil {
-		memfile.Close()
 		t.Fatalf("NewMemoryFile: got err %v, want nil", err)
 	}
 	t.Cleanup(mf.Destroy)
@@ -1185,7 +1188,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartAsyncPagesFileSave got err %v want nil", err)
 	}
-	if err := src.SaveTo(ctx, &metadata, &pgalloc.SaveOpts{PagesFile: apfs}); err != nil {
+	if err := src.SaveTo(ctx, &metadata, &pgalloc.SaveOpts{PageStorage: pgalloc.PageStorageDensePagesFile, PagesFile: apfs}); err != nil {
 		t.Fatalf("SaveTo got err %v want nil", err)
 	}
 	apfs.MemoryFilesDone()
@@ -1200,7 +1203,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
 	}
-	if err := mf.LoadFrom(ctx, &metadata, &pgalloc.LoadOpts{PagesFile: apfl}); err != nil {
+	if err := mf.LoadFrom(ctx, &metadata, &pgalloc.LoadOpts{PageStorage: pgalloc.PageStorageDensePagesFile, PagesFile: apfl}); err != nil {
 		t.Fatalf("LoadFrom got err %v want nil", err)
 	}
 	apfl.MemoryFilesDone()

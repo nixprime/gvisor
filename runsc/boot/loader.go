@@ -46,6 +46,7 @@ import (
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -58,6 +59,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/user"
+	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -281,6 +283,10 @@ type Loader struct {
 
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
+
+	// nextUpperLayers holds donated upper-layer backing files for checkpoint
+	// resume with manual page storage, and unconsumed restore filestore FDs.
+	nextUpperLayers nextUpperLayerPool
 
 	// saveMu serializes save operations. Saves can be requested concurrently:
 	// autosave in save-resume mode is triggered by any task executing the
@@ -879,7 +885,7 @@ func New(args Args) (*Loader, error) {
 	// Create memory file.
 	appMemoryFile := args.AppMemoryFile
 	args.AppMemoryFile = nil
-	mf, err := createMemoryFile(appMemoryFile, args.Conf.AppHugePages, args.HostTHP, memoryAccountingMode(args.Conf.AppMemoryAccounting))
+	mf, err := createMemoryFile(&l.nextUpperLayers, appMemoryFile, args.Conf, args.HostTHP, false /* forRestore */)
 	if err != nil {
 		return nil, fmt.Errorf("creating memory file: %w", err)
 	}
@@ -1334,24 +1340,119 @@ func memoryManagerOpts(conf *config.Config) mm.MemoryManagerOpts {
 	return opts
 }
 
-func createMemoryFile(memfile *os.File, appHugePages bool, hostTHP HostTHP, memAcctMode pgalloc.MemoryAccountingMode) (*pgalloc.MemoryFile, error) {
+type nextUpperLayerPool struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	files map[checkpoint.ResourceID]*os.File
+	// +checklocks:mu
+	restoreSpare []*os.File
+}
+
+func (p *nextUpperLayerPool) set(files map[checkpoint.ResourceID]*os.File) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, f := range p.files {
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+	p.files = files
+}
+
+func (p *nextUpperLayerPool) take(id checkpoint.ResourceID) *os.File {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	f := p.files[id]
+	delete(p.files, id)
+	return f
+}
+
+func (p *nextUpperLayerPool) clear() {
+	p.set(nil)
+}
+
+func (p *nextUpperLayerPool) trackRestoreSpare(f *os.File) {
+	if p == nil || f == nil {
+		return
+	}
+	p.mu.Lock()
+	p.restoreSpare = append(p.restoreSpare, f)
+	p.mu.Unlock()
+}
+
+func (p *nextUpperLayerPool) untrackRestoreSpare(f *os.File) {
+	if p == nil || f == nil {
+		return
+	}
+	p.mu.Lock()
+	for i, sf := range p.restoreSpare {
+		if sf == f {
+			p.restoreSpare = append(p.restoreSpare[:i], p.restoreSpare[i+1:]...)
+			break
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *nextUpperLayerPool) closeRestoreSpares() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	spares := p.restoreSpare
+	p.restoreSpare = nil
+	p.mu.Unlock()
+	for _, f := range spares {
+		_ = f.Close()
+	}
+}
+
+const defaultMemoryFileCopyUpAlignShift = 16 // 64KiB
+
+func memoryFileCopyUpAlignShift(conf *config.Config) uint {
+	if conf == nil || conf.MemoryFileCopyUpAlignShift < 0 {
+		return defaultMemoryFileCopyUpAlignShift
+	}
+	return uint(conf.MemoryFileCopyUpAlignShift)
+}
+
+func newAnonymousMemFile() (*os.File, error) {
+	const memfileName = "runsc-memory"
+	memfd, err := memutil.CreateMemFD(memfileName, 0)
+	if err != nil {
+		return nil, fmt.Errorf("error creating memfd: %w", err)
+	}
+	return os.NewFile(uintptr(memfd), memfileName), nil
+}
+
+func createMemoryFile(pool *nextUpperLayerPool, memfile *os.File, conf *config.Config, hostTHP HostTHP, forRestore bool) (*pgalloc.MemoryFile, error) {
+	memAcctMode := pgalloc.MemoryAccountingCommitted
+	appHugePages := false
+	if conf != nil {
+		memAcctMode = memoryAccountingMode(conf.AppMemoryAccounting)
+		appHugePages = conf.AppHugePages
+	}
 	mfopts := pgalloc.MemoryFileOpts{
 		MemoryAccounting: memAcctMode,
+		CopyUpAlignShift: memoryFileCopyUpAlignShift(conf),
+		// Perform the IMA workaround before seccomp filters are installed, or
+		// outside the sandbox for donated host files.
+		DisableIMAWorkAround: true,
+		Restore:              forRestore,
 		// We can't enable pgalloc.MemoryFileOpts.UseHostMemcgPressure even if
 		// there are memory cgroups specified, because at this point we're already
 		// in a mount namespace in which the relevant cgroupfs is not visible.
 	}
-	if memfile == nil {
-		const memfileName = "runsc-memory"
-		memfd, err := memutil.CreateMemFD(memfileName, 0)
+	if !forRestore && memfile == nil {
+		var err error
+		memfile, err = newAnonymousMemFile()
 		if err != nil {
-			return nil, fmt.Errorf("error creating memfd: %w", err)
+			return nil, err
 		}
-		memfile = os.NewFile(uintptr(memfd), memfileName)
-	} else {
-		// Callers donating an explicit backing file perform the IMA workaround
-		// outside the sandbox.
-		mfopts.DisableIMAWorkAround = true
+		hostmm.IMAWorkAroundForMemFile(memfile.Fd())
 	}
 	if appHugePages {
 		switch hostTHP.ShmemEnabled {
@@ -1396,9 +1497,27 @@ func createMemoryFile(memfile *os.File, appHugePages bool, hostTHP HostTHP, memA
 		}
 	}
 
-	mf, err := pgalloc.NewMemoryFile(memfile, mfopts)
+	initialFile := memfile
+	if forRestore && initialFile != nil {
+		pool.trackRestoreSpare(initialFile)
+	}
+	mf, err := pgalloc.NewMemoryFile(func(resourceID checkpoint.ResourceID, _ int) (*os.File, error) {
+		if f := pool.take(resourceID); f != nil {
+			return f, nil
+		}
+		if initialFile != nil {
+			f := initialFile
+			initialFile = nil
+			pool.untrackRestoreSpare(f)
+			return f, nil
+		}
+		return nil, fmt.Errorf("no upper layer file provided for MemoryFile %q", resourceID)
+	}, mfopts)
 	if err != nil {
-		_ = memfile.Close()
+		if initialFile != nil {
+			pool.untrackRestoreSpare(initialFile)
+			_ = initialFile.Close()
+		}
 		return nil, fmt.Errorf("error creating pgalloc.MemoryFile: %w", err)
 	}
 	return mf, nil
@@ -3088,7 +3207,7 @@ func (l *Loader) registerContainer(spec *specs.Spec, cid string) string {
 
 // unnamedContainerPrefix starts the names given to containers that have none.
 // Such containers must be restored in the order they were created.
-const unnamedContainerPrefix = "__no_name_"
+const unnamedContainerPrefix = sentryapi.UnnamedContainerPrefix
 
 // +checklocks:l.mu
 func (l *Loader) registerContainerLocked(spec *specs.Spec, cid string) string {

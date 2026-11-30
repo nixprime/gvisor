@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -52,8 +54,15 @@ type SaveOpts struct {
 	PagesMetadata io.WriteCloser
 
 	// PagesFile is the file in which all MemoryFile pages are stored if
-	// PagesFile is non-nil. Otherwise this content is stored in Destination.
+	// PagesFile is non-nil. If PagesMetadata is non-nil and PagesFile is nil,
+	// MemoryFile page contents are not stored (pgalloc.PageStorageManual). If
+	// both PagesMetadata and PagesFile are nil, page contents are stored inline
+	// in Destination.
 	PagesFile stateio.AsyncWriter
+
+	// NewUpperLayerFiles holds optional new empty upper-layer backing files by
+	// MemoryFile ResourceID when Resume is true with manual page storage.
+	NewUpperLayerFiles map[checkpoint.ResourceID]*os.File
 
 	// Key is used to enable state integrity check.
 	Key []byte
@@ -61,9 +70,8 @@ type SaveOpts struct {
 	// Metadata is save metadata.
 	Metadata map[string]string
 
-	// AppMFExcludeCommittedZeroPages is the value of
-	// pgalloc.SaveOpts.ExcludeCommittedZeroPages for the application memory
-	// file.
+	// AppMFExcludeCommittedZeroPages indicates whether committed zero-filled
+	// pages in the application memory file should be excluded from storage.
 	AppMFExcludeCommittedZeroPages bool
 
 	// Resume indicates if the statefile is used for save-resume.
@@ -110,6 +118,12 @@ func (opts *SaveOpts) Close() error {
 	if opts.PagesFile != nil {
 		err = errors.Join(err, opts.PagesFile.Close())
 		opts.PagesFile = nil
+	}
+	for id, f := range opts.NewUpperLayerFiles {
+		if f != nil {
+			err = errors.Join(err, f.Close())
+		}
+		delete(opts.NewUpperLayerFiles, id)
 	}
 	if opts.FSSaveOpts != nil {
 		err = errors.Join(err, opts.FSSaveOpts.Close())

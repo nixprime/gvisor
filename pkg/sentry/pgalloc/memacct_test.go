@@ -395,13 +395,13 @@ func TestMemoryAccountingAllocatedImportMetadata(t *testing.T) {
 	}
 	checkAcctAllocatedBytes(t, f, allocLen)
 	f.mu.Lock()
-	pb := f.exportMetadataProto()
+	pb := f.exportMetadataProto("test-upper-layer")
 	f.mu.Unlock()
 
 	restored := newTestNoReleaseMemoryFile(t, MemoryFileOpts{
 		MemoryAccounting: MemoryAccountingAllocated,
 	})
-	if err := restored.importMetadataProto(pb); err != nil {
+	if _, _, err := restored.importMetadataProto(pb, &LoadOpts{PageStorage: PageStorageInline}); err != nil {
 		t.Fatalf("importMetadataProto failed: %v", err)
 	}
 	checkAcctAllocatedBytes(t, restored, allocLen)

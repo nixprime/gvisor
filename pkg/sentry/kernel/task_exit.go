@@ -298,23 +298,29 @@ func (*runExitMain) execute(t *Task) taskRunState {
 
 	t.ResetKcov()
 
-	// If the task has a cleartid, and the thread group wasn't killed by a
-	// signal, handle that before releasing the MM.
-	if t.cleartid != 0 {
-		t.tg.signalHandlers.mu.Lock()
-		signaled := t.tg.exiting && t.tg.exitStatus.Signaled()
-		t.tg.signalHandlers.mu.Unlock()
-		if !signaled {
-			zero := ThreadID(0)
-			if _, err := zero.CopyOut(t, t.cleartid); err == nil {
-				t.Futex().Wake(t, t.cleartid, false, ^uint32(0), 1)
+	// When the entire TaskSet is exiting (via TaskSet.Kill after saving), do not
+	// mutate guest memory via cleartid or robust futex cleanup, since no task
+	// can observe it and PageStorageManual checkpoints retain the MemoryFile's
+	// upper layer file directly.
+	if !t.tg.pidns.owner.IsExiting() {
+		// If the task has a cleartid, and the thread group wasn't killed by a
+		// signal, handle that before releasing the MM.
+		if t.cleartid != 0 {
+			t.tg.signalHandlers.mu.Lock()
+			signaled := t.tg.exiting && t.tg.exitStatus.Signaled()
+			t.tg.signalHandlers.mu.Unlock()
+			if !signaled {
+				zero := ThreadID(0)
+				if _, err := zero.CopyOut(t, t.cleartid); err == nil {
+					t.Futex().Wake(t, t.cleartid, false, ^uint32(0), 1)
+				}
+				// If the CopyOut fails, there's nothing we can do.
 			}
-			// If the CopyOut fails, there's nothing we can do.
 		}
-	}
 
-	// Handle the robust futex list.
-	t.exitRobustList()
+		// Handle the robust futex list.
+		t.exitRobustList()
+	}
 
 	// Update max RSS before releasing the task's MM.
 	t.tg.pidns.owner.mu.Lock()

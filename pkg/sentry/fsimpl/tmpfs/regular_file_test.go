@@ -26,11 +26,15 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/lock"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -336,17 +340,15 @@ func TestTruncate(t *testing.T) {
 // data in a disk-backed MemoryFile. It returns the FD and the MemoryFile.
 func newDiskBackedFileFD(ctx context.Context, tb testing.TB) (*vfs.FileDescription, *pgalloc.MemoryFile) {
 	tb.Helper()
-	file, err := os.CreateTemp(tb.TempDir(), "tmpfs-disk-backed")
-	if err != nil {
-		tb.Fatalf("os.CreateTemp failed: %v", err)
-	}
-	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+	dir := tb.TempDir()
+	mf, err := pgalloc.NewMemoryFile(func(_ checkpoint.ResourceID, _ int) (*os.File, error) {
+		return os.CreateTemp(dir, "tmpfs-disk-backed")
+	}, pgalloc.MemoryFileOpts{
 		DelayedEviction:  pgalloc.DelayedEvictionDisabled,
 		MemoryAccounting: pgalloc.MemoryAccountingDisabled,
 		DiskBackedFile:   true,
 	})
 	if err != nil {
-		file.Close()
 		tb.Fatalf("pgalloc.NewMemoryFile failed: %v", err)
 	}
 	tb.Cleanup(mf.Destroy)
@@ -436,6 +438,156 @@ func TestDiskBackedWriteHostFault(t *testing.T) {
 				t.Errorf("fd.PRead got data different from the written data")
 			}
 		})
+	}
+}
+
+// lockingMappedIO simulates mm.MemoryManager acting simultaneously as the
+// usermem.IO source of write(2) (holding activeMu.RLock across
+// WriteFromBlocks) and as a memmap.FileMappingSpace (acquiring activeMu.Lock
+// in BeginFileMappingReadOnly / EndFileMappingReadOnly).
+type lockingMappedIO struct {
+	usermem.IO
+	mu       sync.RWMutex
+	buf      []byte
+	beginCnt int
+	endCnt   int
+}
+
+func (lio *lockingMappedIO) CopyInTo(ctx context.Context, ars hostarch.AddrRangeSeq, dst safemem.Writer, opts usermem.IOOpts) (int64, error) {
+	lio.mu.RLock()
+	defer lio.mu.RUnlock()
+	var total int64
+	for !ars.IsEmpty() {
+		ar := ars.Head()
+		n, err := dst.WriteFromBlocks(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(lio.buf[ar.Start:ar.End])))
+		total += int64(n)
+		if err != nil {
+			return total, err
+		}
+		ars = ars.Tail()
+	}
+	return total, nil
+}
+
+func (lio *lockingMappedIO) BeginFileMappingReadOnly(mr memmap.Uint64Range, _ memmap.File, _ memmap.FileRange) error {
+	lio.mu.Lock()
+	lio.beginCnt++
+	lio.mu.Unlock()
+	return nil
+}
+
+func (lio *lockingMappedIO) EndFileMappingReadOnly(mr memmap.Uint64Range, _ memmap.File, _ memmap.FileRange) {
+	lio.mu.Lock()
+	lio.endCnt++
+	lio.mu.Unlock()
+}
+
+// TestLowerLayerWriteWithMappedIO verifies that writing to a tmpfs file backed
+// by lower-layer MemoryFile pages does not call MakeFileMappingsWritable while
+// the source usermem.IO lock is held.
+func TestLowerLayerWriteWithMappedIO(t *testing.T) {
+	ctx := contexttest.Context(t)
+	dir := t.TempDir()
+	mf, err := pgalloc.NewMemoryFile(func(_ checkpoint.ResourceID, layer int) (*os.File, error) {
+		return os.CreateTemp(dir, fmt.Sprintf("tmpfs-layer-%d-", layer))
+	}, pgalloc.MemoryFileOpts{
+		DelayedEviction:  pgalloc.DelayedEvictionDisabled,
+		MemoryAccounting: pgalloc.MemoryAccountingDisabled,
+		CopyUpAlignShift: hostarch.PageShift,
+	})
+	if err != nil {
+		t.Fatalf("pgalloc.NewMemoryFile: %v", err)
+	}
+	t.Cleanup(mf.Destroy)
+
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+		AllowUserMount: true,
+	})
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			InternalData: FilesystemOpts{MemoryFile: mf},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	t.Cleanup(func() { mntns.DecRef(ctx) })
+	root := mntns.Root(ctx)
+	t.Cleanup(func() { root.DecRef(ctx) })
+
+	fd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("file"),
+	}, &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  linux.ModeRegular | 0644,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt: %v", err)
+	}
+	t.Cleanup(func() { fd.DecRef(ctx) })
+
+	pageSize := int(hostarch.PageSize)
+	size := 2 * pageSize
+	initial := bytes.Repeat([]byte{'A'}, size)
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(initial), 0, vfs.WriteOptions{}); err != nil || n != int64(size) {
+		t.Fatalf("initial PWrite: got (%d, %v), want (%d, nil)", n, err, size)
+	}
+
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	rf.dataMu.RLock()
+	fr := rf.data.FirstSegment().FileRange()
+	rf.dataMu.RUnlock()
+	if fr.Length() != uint64(size) {
+		t.Fatalf("unexpected FileRange %v, want length %d", fr, size)
+	}
+
+	// Register lio as a mapping of the same pages, then push an upper layer so
+	// both pages reside in lower layer 0.
+	newData := make([]byte, size)
+	for i := range newData {
+		newData[i] = byte('B' + (i / pageSize))
+	}
+	lio := &lockingMappedIO{buf: newData}
+	mr := memmap.Uint64Range{0, uint64(size)}
+	mf.AddFileMapping(lio, mr, fr.Start, hostarch.ReadWrite, 0)
+	t.Cleanup(func() { mf.RemoveFileMapping(lio, mr, fr.Start) })
+
+	if err := mf.PushUpperLayer("layer-0"); err != nil {
+		t.Fatalf("PushUpperLayer: %v", err)
+	}
+
+	// Copy up only page 0 first, so a 2-page PWrite spans an already-writable
+	// upper page followed by a lower-layer page (exercising partial write +
+	// retry in pwrite).
+	page0FR := memmap.FileRange{Start: fr.Start, End: fr.Start + uint64(pageSize)}
+	if err := mf.MakeFileMappingsWritable(page0FR, fr); err != nil {
+		t.Fatalf("MakeFileMappingsWritable(page 0): %v", err)
+	}
+
+	seq := usermem.IOSequence{
+		IO:    lio,
+		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(size)}),
+	}
+	if n, err := fd.PWrite(ctx, seq, 0, vfs.WriteOptions{}); err != nil || n != int64(size) {
+		t.Fatalf("PWrite over upper+lower pages: got (%d, %v), want (%d, nil)", n, err, size)
+	}
+	if lio.endCnt < 2 {
+		t.Errorf("lio.endCnt = %d, want >= 2", lio.endCnt)
+	}
+
+	got := make([]byte, size)
+	if n, err := fd.PRead(ctx, usermem.BytesIOSequence(got), 0, vfs.ReadOptions{}); err != nil || n != int64(size) {
+		t.Fatalf("PRead: got (%d, %v), want (%d, nil)", n, err, size)
+	}
+	if !bytes.Equal(got, newData) {
+		t.Errorf("PRead returned unexpected data")
 	}
 }
 

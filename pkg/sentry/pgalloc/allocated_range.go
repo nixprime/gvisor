@@ -29,7 +29,7 @@ import (
 //
 // +stateify savable
 type MemoryFileAllocatedRange struct {
-	f  *MemoryFile      `state:".(checkpoint.ResourceID)"`
+	f  *MemoryFile `state:".(checkpoint.ResourceID)"`
 	fr memmap.FileRange
 
 	mu allocatedRangeRWMutex `state:"nosave"`
@@ -170,5 +170,7 @@ func (alloc *MemoryFileAllocatedRange) loadF(ctx context.Context, resourceID che
 func (alloc *MemoryFileAllocatedRange) afterLoad(context.Context) {
 	if alloc.fr.Length() == 0 {
 		alloc.f = nil
+		return
 	}
+	alloc.f.RestoreFileMapping(alloc, memmap.Uint64Range{0, alloc.fr.Length()}, alloc.fr.Start)
 }

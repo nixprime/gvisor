@@ -412,6 +412,10 @@ type Config struct {
 	// main application MemoryFile instead of using a memfd.
 	AppMemoryFileDir string `flag:"app-memory-file-dir"`
 
+	// MemoryFileCopyUpAlignShift is pgalloc.MemoryFileOpts.CopyUpAlignShift, or
+	// -1 for unspecified default behavior.
+	MemoryFileCopyUpAlignShift int `flag:"memory-file-copy-up-align-shift"`
+
 	// FaultAllocAlignShift is mm.MemoryManagerOpts.FaultAllocAlignShift, or -1
 	// for unspecified default behavior.
 	FaultAllocAlignShift int `flag:"fault-alloc-align-shift"`

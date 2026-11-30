@@ -231,11 +231,12 @@ func (fs *filesystem) afterLoad(ctx goContext.Context) {
 }
 
 // afterLoad is invoked by stateify.
-func (i *inode) afterLoad(goContext.Context) {
+func (i *inode) afterLoad(ctx goContext.Context) {
 	i.readFD = atomicbitops.FromInt32(-1)
 	i.writeFD = atomicbitops.FromInt32(-1)
 	i.mmapFD = atomicbitops.FromInt32(-1)
 	i.cache.Init(&i.dataMu)
+	i.cache.Restore(pgalloc.MemoryFileFromContext(ctx))
 }
 
 // afterLoad is invoked by stateify.

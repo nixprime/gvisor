@@ -138,6 +138,10 @@ type filesystem struct {
 
 	// ovlWhiteout is the shared overlay whiteout device. It is protected by mu.
 	ovlWhiteout *deviceFile
+
+	// pendingRestoreRegularFiles holds regularFiles whose afterLoad ran before
+	// fs.loadMf populated fs.mf.
+	pendingRestoreRegularFiles []*regularFile `state:"nosave"`
 }
 
 // Name implements vfs.FilesystemType.Name.

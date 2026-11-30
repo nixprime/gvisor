@@ -19,6 +19,7 @@ import (
 	gtime "time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -110,16 +111,27 @@ type PortForwardOpts struct {
 // ContMgrRestore restores a container from a statefile.
 const ContMgrRestore = "containerManager.Restore"
 
+// RestoreLayer describes a single MemoryFile layer backing file donated during
+// restore.
+type RestoreLayer struct {
+	ResourceID checkpoint.ResourceID `json:"resource_id"`
+	IDs        []string              `json:"ids"`
+}
+
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
 	// FilePayload contains, in order:
 	// 1. checkpoint state file.
-	// 2. optional checkpoint pages metadata file.
-	// 3. optional checkpoint pages file.
-	// 4. optional main application MemoryFile.
-	// 5. optional platform device file.
+	// 2. optional checkpoint pages metadata file (if HavePagesFile).
+	// 3. optional checkpoint pages file (if HavePagesFile && !ExcludePagesFile).
+	// 4. len(Layers) MemoryFile layer backing files.
+	// 5. optional main application MemoryFile (if HaveAppMemoryFile).
+	// 6. optional platform device file (if HaveDeviceFile).
 	urpc.FilePayload
 	HavePagesFile     bool
+	ExcludePagesFile  bool
+	ReuseUpperLayer   bool
+	Layers            []RestoreLayer
 	HaveAppMemoryFile bool
 	HaveDeviceFile    bool
 	Background        bool

@@ -120,7 +120,7 @@ func (k *Kernel) FSSave(ctx context.Context, opts *FSSaveOpts) (err error) {
 	if opts.ExitAfterSaving {
 		defer k.Kill(linux.WaitStatusExit(0)) // consistent with sentry/state.SaveOpts.Save
 	}
-	return k.quiescePausedAnd(ctx, func() error {
+	return k.quiescePausedAnd(ctx, !opts.ExitAfterSaving, func() error {
 		for i := range opts.Bundles {
 			if err := k.fsSaveLocked(ctx, &opts.Bundles[i], opts.RunscVersion, nil /* mfsToSave */, nil /* matchCtx */); err != nil {
 				return fmt.Errorf("bundle %d: %w", i, err)
@@ -200,7 +200,8 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 	})
 	defer asyncPageSaveCleanup.Clean()
 	mfOpts := pgalloc.SaveOpts{
-		PagesFile: apfs,
+		PageStorage: pgalloc.PageStorageDensePagesFile,
+		PagesFile:   apfs,
 	}
 
 	manifest := &fspb.Manifest{

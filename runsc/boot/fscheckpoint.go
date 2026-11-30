@@ -635,6 +635,7 @@ func (fsr *fsRestore) memoryFileLoadArgs(id checkpoint.ResourceID, cid string) (
 	}
 	c.asyncLoads++ // +checklocksignore
 	return bytes.NewReader(pagesMetadata[mmf.PagesMetadataStart:mmf.PagesMetadataEnd]), &pgalloc.LoadOpts{
+		PageStorage:     pgalloc.PageStorageDensePagesFile,
 		PagesFile:       bundle.apfl,
 		PagesFileOffset: mmf.PagesStart,
 		DoneCallback: func(err error) {

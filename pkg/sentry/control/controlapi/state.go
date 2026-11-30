@@ -17,6 +17,7 @@ package controlapi
 import (
 	"time"
 
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/urpc"
 )
@@ -33,21 +34,32 @@ type SaveOpts struct {
 	// Metadata is the set of metadata to prepend to the state file.
 	Metadata map[string]string `json:"metadata"`
 
-	// AppMFExcludeCommittedZeroPages is the value of
-	// pgalloc.SaveOpts.ExcludeCommittedZeroPages for the application memory
-	// file.
+	// AppMFExcludeCommittedZeroPages indicates whether committed zero-filled
+	// pages in the application memory file should be excluded from storage.
 	AppMFExcludeCommittedZeroPages bool `json:"app_mf_exclude_committed_zero_pages"`
 
-	// HavePagesFile indicates whether the pages file and its corresponding
-	// metadata file is provided.
+	// HavePagesFile indicates whether the pages metadata file (and, unless
+	// ExcludePagesFile is true, the pages file) is provided.
 	HavePagesFile bool `json:"have_pages_file"`
+
+	// ExcludePagesFile indicates that MemoryFile page contents should not be
+	// written to a pages file (pgalloc.PageStorageManual). Requires
+	// HavePagesFile to be true so that MemoryFile metadata is written to the
+	// pages metadata file.
+	ExcludePagesFile bool `json:"exclude_pages_file,omitempty"`
+
+	// NewUpperLayerResourceIDs lists the MemoryFile ResourceIDs corresponding to
+	// new empty upper-layer backing files appended at the end of FilePayload
+	// when Resume && ExcludePagesFile.
+	NewUpperLayerResourceIDs []checkpoint.ResourceID `json:"new_upper_layer_resource_ids,omitempty"`
 
 	// FilePayload contains the following:
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file (if HavePagesFile is true).
-	// 3. optional checkpoint pages file (if HavePagesFile is true).
+	// 3. optional checkpoint pages file (if HavePagesFile && !ExcludePagesFile).
 	// 4. 4 files (manifest, multi-tar, pages metadata, pages) per bundle in
 	//    SplitFSCheckpointPaths, in bundle order.
+	// 5. 1 new upper layer file per entry in NewUpperLayerResourceIDs.
 	urpc.FilePayload
 
 	// Resume indicates if the sandbox process should continue running
@@ -100,4 +112,16 @@ type SaveRestoreExecOpts struct {
 
 	// ContainerID is the ID of the container that the save/restore binary executes in.
 	ContainerID string
+}
+
+// SavedMemoryFileLayers records the ordered layer IDs saved for a single
+// MemoryFile.
+type SavedMemoryFileLayers struct {
+	ResourceID checkpoint.ResourceID `json:"resource_id"`
+	LayerIDs   []string              `json:"layer_ids"`
+}
+
+// SaveReply is the reply to a checkpoint request.
+type SaveReply struct {
+	SavedLayers []SavedMemoryFileLayers `json:"saved_layers,omitempty"`
 }

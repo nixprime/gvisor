@@ -475,3 +475,10 @@ retryZero:
 	}
 	return pagesFreed
 }
+
+// Restore re-registers all file mappings in m with mf during restore.
+func (m *SparseFileBackedMappable) Restore(mf *pgalloc.MemoryFile) {
+	for seg := m.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		mf.RestoreFileMapping(m, memmap.Uint64Range(seg.Range()), seg.ValuePtr().Offset)
+	}
+}

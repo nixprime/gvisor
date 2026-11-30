@@ -25,6 +25,7 @@ message UnfreeRangeProto {
   uint64 start = 1;
   uint64 end = 2;
   uint64 refs = 3;
+  uint32 layer = 4;
 }
 
 message MemAcctRangeProto {
@@ -54,4 +55,5 @@ message MemoryFileMetadataProto {
   repeated FileRangeProto unwaste_small = 6;
   repeated FileRangeProto unwaste_huge = 7;
   map<uint64, uint64> subreleased = 8;
+  repeated string layers = 9;
 }

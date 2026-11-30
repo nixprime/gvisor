@@ -66,6 +66,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -422,14 +423,14 @@ func init() {
 
 func createMemoryFile() (*pgalloc.MemoryFile, error) {
 	const memfileName = "systrap-memory"
-	fd, err := memutil.CreateMemFD(memfileName, 0)
+	mf, err := pgalloc.NewMemoryFile(func(_ checkpoint.ResourceID, _ int) (*os.File, error) {
+		fd, err := memutil.CreateMemFD(memfileName, 0)
+		if err != nil {
+			return nil, fmt.Errorf("error creating memfd: %w", err)
+		}
+		return os.NewFile(uintptr(fd), memfileName), nil
+	}, pgalloc.MemoryFileOpts{})
 	if err != nil {
-		return nil, fmt.Errorf("error creating memfd: %v", err)
-	}
-	memfile := os.NewFile(uintptr(fd), memfileName)
-	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{})
-	if err != nil {
-		memfile.Close()
 		return nil, fmt.Errorf("error creating pgalloc.MemoryFile: %v", err)
 	}
 	return mf, nil

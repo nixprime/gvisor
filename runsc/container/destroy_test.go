@@ -113,7 +113,7 @@ func TestKeepFilestore(t *testing.T) {
 				ID:            "container",
 				KeepFilestore: keep,
 			}
-			f, err := c.createGoferFilestoreInDir("/", filestoreDir)
+			f, _, err := c.createGoferFilestoreInDir("/", filestoreDir)
 			if err != nil {
 				t.Fatalf("createGoferFilestoreInDir failed: %v", err)
 			}

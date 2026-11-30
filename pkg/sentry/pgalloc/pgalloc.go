@@ -17,10 +17,11 @@
 //
 // Lock order:
 //
-//	MemoryFileAllocatedRange.mu
-//	  AsyncPagesFileLoad.amflsMu
-//	    MemoryFile.mu
-//	      AsyncPagesFileLoad.mu
+//	MemoryFile.copyUpMu
+//	  (memmap.FileMappingSpace locks, e.g. mm.MemoryManager.activeMu, MemoryFileAllocatedRange.mu)
+//	    AsyncPagesFileLoad.amflsMu
+//	      MemoryFile.mu
+//	        AsyncPagesFileLoad.mu
 package pgalloc
 
 import (
@@ -106,7 +107,24 @@ type MemoryFile struct {
 	// discussion of khugepaged elsewhere in this file), but the assumption is
 	// consistent with legacy behavior.
 
-	mu memoryFileMutex
+	copyUpMu copyUpMutex
+	mu       memoryFileMutex
+
+	// fileMappings tracks active memmap.FileMappingSpace mappings by FileRange.
+	// It is not populated when opts.MemoryAccounting == MemoryAccountingCommitted,
+	// since lowers is always empty in that mode.
+	//
+	// fileMappings is protected by mu.
+	fileMappings fileMappingSet
+
+	// pagePins is the number of outstanding page pins. pagePins is protected by
+	// mu.
+	pagePins uint64
+
+	// metadataLoaded is true once initial creation (for non-Restore
+	// MemoryFiles) or LoadFrom metadata import has completed.
+	// metadataLoaded is protected by mu.
+	metadataLoaded bool
 
 	// unwasteSmall and unwasteHuge track waste ranges backed by small/huge pages
 	// respectively. Both sets are "inverted"; segments exist for all ranges that
@@ -167,9 +185,10 @@ type MemoryFile struct {
 	// each page. Non-empty gaps in memAcct represent pages known to be
 	// uncommitted (void, free, and sub-released pages).
 	//
-	// knownCommittedBytes is the number of bytes in the file known to be
-	// committed, i.e. the span of all segments in memAcct for which
-	// knownCommitted is true.
+	// knownCommittedBytes is the number of bytes in the upper layer file known
+	// to be committed, i.e. the span of all segments in memAcct for which
+	// knownCommitted is true. Lower-layer pages always have knownCommitted set
+	// to false.
 	//
 	// commitSeq is a sequence counter used to detect races between scans for
 	// committed pages and concurrent decommitment.
@@ -207,6 +226,16 @@ type MemoryFile struct {
 	// opts holds options passed to NewMemoryFile. opts is immutable.
 	opts MemoryFileOpts
 
+	copyUpSmallAlignShift uint8
+	copyUpHugeAlignShift  uint8
+
+	// newUpperLayerFile creates a new upper layer backing file.
+	newUpperLayerFile func(resourceID checkpoint.ResourceID, layer int) (*os.File, error)
+
+	// nextLayer is the layer index to pass to the next call to
+	// newUpperLayerFile. nextLayer is protected by mu.
+	nextLayer int
+
 	// savable is true if this MemoryFile will be saved via SaveTo() during
 	// the kernel's SaveTo operation.
 	savable atomicbitops.Bool
@@ -214,6 +243,11 @@ type MemoryFile struct {
 	// destroyed is set by Destroy to instruct the releaser goroutine to
 	// release all MemoryFile resources and exit. destroyed is protected by mu.
 	destroyed bool
+
+	// preserveUpperOnExit is set when SaveTo succeeds with PageStorageManual and
+	// ExitAfterSaving, preventing upper-layer pages from being decommitted or
+	// recycled while the sentry exits.
+	preserveUpperOnExit atomic.Bool
 
 	// stopNotifyPressure stops memory cgroup pressure level
 	// notifications used to drive eviction. stopNotifyPressure is
@@ -224,8 +258,20 @@ type MemoryFile struct {
 	// failed async page loading.
 	asyncPageLoad atomic.Pointer[asyncMemoryFileLoad]
 
-	// file is the backing file. The file pointer is immutable.
+	// file is the backing file for the upper layer.
 	file *os.File
+
+	lowers []lowerLayer
+
+	// lastSavedLayers holds the layer IDs most recently written by SaveTo or
+	// imported by LoadFrom. Protected by mu.
+	lastSavedLayers []string
+
+	// haveLowers is true if len(lowers) is non-zero. haveLowers is only mutable
+	// during PushUpperLayer and LoadFrom.
+	//
+	// Invariant: haveLowers => opts.MemoryAccounting != MemoryAccountingCommitted.
+	haveLowers bool
 
 	// chunks holds metadata for each usable chunk in the backing file.
 	//
@@ -244,14 +290,32 @@ const (
 	maxChunks  = math.MaxInt64 / chunkSize // because file size is int64
 )
 
+// lowerLayer represents a layer backed by a single file whose contents are
+// immutable.
+type lowerLayer struct {
+	// ids are the layer IDs for the layers backed by this file.
+	ids []string
+
+	// file is the backing file.
+	file *os.File
+}
+
 // chunkInfo is the value type of MemoryFile.chunks.
 //
 // +stateify savable
 type chunkInfo struct {
-	// mapping is the start address of a mapping of the chunk.
+	// mapping is the start address of a mapping of the chunk in the upper
+	// layer.
 	//
 	// mapping is immutable.
 	mapping uintptr `state:"nosave"`
+
+	// lowerMappings holds the start address of a mapping of the chunk in each
+	// lower layer, indexed by MemoryFile.lowers index, or 0 if the lower layer
+	// does not span this chunk.
+	//
+	// lowerMappings is immutable.
+	lowerMappings []uintptr `state:"nosave"`
 
 	// huge is true if this chunk is expected to be hugepage-backed and false if
 	// this chunk is expected to be smallpage-backed.
@@ -295,6 +359,10 @@ type unfreeInfo struct {
 	// and zero for void, waste, releasing, and sub-released pages, as well as
 	// pages backed by a different page size.
 	refs uint64
+
+	// If lower >= 0, it is the index into MemoryFile.lowers of the lower layer
+	// that contains data for these pages.
+	lower int
 }
 
 // memAcctInfo is the value type of MemoryFile.memAcct.
@@ -309,10 +377,11 @@ type memAcctInfo struct {
 	// memCgID is the memory cgroup ID to which represented pages are accounted.
 	memCgID uint32
 
-	// knownCommitted is true if represented pages are definitely committed.
-	// (If knownCommitted is false, represented pages may or may not be
-	// committed; pages that are definitely not committed are represented by
-	// gaps in MemoryFile.memAcct.)
+	// knownCommitted is true if represented pages are definitely committed in
+	// the upper layer file. (If knownCommitted is false, represented pages may
+	// or may not be committed; pages that are definitely not committed are
+	// represented by gaps in MemoryFile.memAcct. Lower-layer pages always have
+	// knownCommitted == false.)
 	knownCommitted bool
 
 	// If true, represented pages are waste or releasing pages.
@@ -410,6 +479,15 @@ type MemoryFileOpts struct {
 	// the MemoryFile is accounted in usage.MemoryAccounting.
 	MemoryAccounting MemoryAccountingMode
 
+	// CopyUpAlignShift is the binary logarithm of the copy-up size for write
+	// requests on pages stored in lower layers.
+	CopyUpAlignShift uint
+
+	// If Restore is true, the MemoryFile will be initialized by a subsequent
+	// call to LoadFrom, so NewMemoryFile will not open an initial upper layer
+	// file.
+	Restore bool
+
 	// If DisableSeekData is true, MemoryFile.SaveTo will not use
 	// lseek(SEEK_DATA/SEEK_HOLE) to skip host holes, and will instead scan all
 	// possibly-committed pages directly.
@@ -482,10 +560,10 @@ const (
 	DelayedEvictionManual
 )
 
-// NewMemoryFile creates a MemoryFile backed by the given file. If
-// NewMemoryFile succeeds, ownership of file is transferred to the returned
-// MemoryFile.
-func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
+// NewMemoryFile creates a MemoryFile whose upper layer files are provided by
+// newUpperLayerFile. If NewMemoryFile succeeds, ownership of files returned by
+// newUpperLayerFile is transferred to the returned MemoryFile.
+func NewMemoryFile(newUpperLayerFile func(resourceID checkpoint.ResourceID, layer int) (*os.File, error), opts MemoryFileOpts) (*MemoryFile, error) {
 	switch opts.DelayedEviction {
 	case DelayedEvictionDefault:
 		opts.DelayedEviction = DelayedEvictionEnabled
@@ -502,14 +580,35 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 	default:
 		return nil, fmt.Errorf("invalid MemoryFileOpts.MemoryAccounting: %v", opts.MemoryAccounting)
 	}
-
-	// Truncate the file to 0 bytes first to ensure that it's empty.
-	if err := file.Truncate(0); err != nil {
-		return nil, err
+	if opts.CopyUpAlignShift >= uint(hostarch.AddrBits) {
+		return nil, fmt.Errorf("invalid MemoryFileOpts.CopyUpAlignShift: %d", opts.CopyUpAlignShift)
 	}
+	if newUpperLayerFile == nil && !opts.Restore {
+		return nil, fmt.Errorf("newUpperLayerFile must be provided")
+	}
+
+	var file *os.File
+	nextLayer := 0
+	if !opts.Restore {
+		var err error
+		file, err = newUpperLayerFile(opts.ResourceID, 0)
+		if err != nil {
+			return nil, err
+		}
+		// Truncate the file to 0 bytes first to ensure that it's empty.
+		if err := file.Truncate(0); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		nextLayer = 1
+	}
+
 	f := &MemoryFile{
-		opts: opts,
-		file: file,
+		opts:              opts,
+		newUpperLayerFile: newUpperLayerFile,
+		nextLayer:         nextLayer,
+		metadataLoaded:    !opts.Restore,
+		file:              file,
 	}
 	f.initFields()
 
@@ -523,6 +622,9 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 			}
 		}, "low")
 		if err != nil {
+			if file != nil {
+				_ = file.Close()
+			}
 			return nil, fmt.Errorf("failed to configure memcg pressure level notifications: %v", err)
 		}
 		f.stopNotifyPressure = stop
@@ -530,20 +632,22 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 
 	go f.releaserMain() // S/R-SAFE: f.mu
 
-	if !opts.DisableIMAWorkAround {
+	if file != nil && !opts.DisableIMAWorkAround {
 		hostmm.IMAWorkAroundForMemFile(file.Fd())
 	}
 	return f, nil
 }
 
 func (f *MemoryFile) initFields() {
+	f.copyUpSmallAlignShift = uint8(max(hostarch.PageShift, f.opts.CopyUpAlignShift))
+	f.copyUpHugeAlignShift = uint8(max(hostarch.HugePageShift, f.opts.CopyUpAlignShift))
 	// Initially, all pages are void.
 	fullFR := memmap.FileRange{0, math.MaxUint64}
 	f.unwasteSmall.InsertRange(fullFR, unwasteInfo{})
 	f.unwasteHuge.InsertRange(fullFR, unwasteInfo{})
 	f.releaseCond.L = &f.mu
-	f.unfreeSmall.InsertRange(fullFR, unfreeInfo{})
-	f.unfreeHuge.InsertRange(fullFR, unfreeInfo{})
+	f.unfreeSmall.InsertRange(fullFR, unfreeInfo{lower: -1})
+	f.unfreeHuge.InsertRange(fullFR, unfreeInfo{lower: -1})
 	f.subreleased = make(map[uint64]uint64)
 	f.evictable = make(map[EvictableMemoryUser]*evictableMemoryUserInfo)
 	chunks := []chunkInfo(nil)
@@ -568,7 +672,7 @@ func (f *MemoryFile) releaserDestroyLocked() {
 		panic("destroyed is no longer set")
 	}
 
-	if f.opts.DecommitOnDestroy {
+	if f.opts.DecommitOnDestroy && !f.preserveUpperOnExit.Load() && f.file != nil {
 		if chunks := f.chunksLoad(); len(chunks) != 0 {
 			if err := f.decommitFile(memmap.FileRange{0, uint64(len(chunks)) * chunkSize}); err != nil {
 				panic(fmt.Sprintf("failed to decommit entire memory file during destruction: %v", err))
@@ -576,18 +680,37 @@ func (f *MemoryFile) releaserDestroyLocked() {
 		}
 	}
 
-	f.file.Close()
-	// Ensure that any attempts to use f.file.Fd() fail instead of getting a fd
-	// that has possibly been reassigned.
-	f.file = nil
+	if f.file != nil {
+		f.file.Close()
+		// Ensure that any attempts to use f.file.Fd() fail instead of getting a fd
+		// that has possibly been reassigned.
+		f.file = nil
+	}
+	for i := range f.lowers {
+		if f.lowers[i].file != nil {
+			f.lowers[i].file.Close()
+			f.lowers[i].file = nil
+		}
+	}
 	chunks := f.chunksLoad()
 	for i := range chunks {
 		chunk := &chunks[i]
-		_, _, errno := unix.Syscall(unix.SYS_MUNMAP, chunk.mapping, chunkSize, 0)
-		if errno != 0 {
-			log.Warningf("Failed to unmap mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, errno)
+		if chunk.mapping != 0 {
+			_, _, errno := unix.Syscall(unix.SYS_MUNMAP, chunk.mapping, chunkSize, 0)
+			if errno != 0 {
+				log.Warningf("Failed to unmap mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, errno)
+			}
+			chunk.mapping = 0
 		}
-		chunk.mapping = 0
+		for li, lm := range chunk.lowerMappings {
+			if lm != 0 {
+				_, _, errno := unix.Syscall(unix.SYS_MUNMAP, lm, chunkSize, 0)
+				if errno != 0 {
+					log.Warningf("Failed to unmap lower layer %d mapping %#x for MemoryFile chunk %d: %v", li, lm, i, errno)
+				}
+				chunk.lowerMappings[li] = 0
+			}
+		}
 	}
 }
 
@@ -673,6 +796,8 @@ const (
 type allocState struct {
 	length     uint64
 	opts       AllocOpts
+	fms        memmap.FileMappingSpace
+	mr         memmap.Uint64Range
 	willCommit bool // either us or our caller
 	recycled   bool
 	huge       bool
@@ -699,6 +824,8 @@ func (f *MemoryFile) Allocate(fms memmap.FileMappingSpace, mr memmap.Uint64Range
 	alloc := allocState{
 		length:     length,
 		opts:       opts,
+		fms:        fms,
+		mr:         mr,
 		willCommit: opts.Mode != AllocateUncommitted,
 		huge:       opts.Huge && f.opts.ExpectHugepages,
 	}
@@ -842,12 +969,15 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 			// Update reference count for these pages from 0 to 1.
 			unfree.MutateFullRange(fr, func(ufseg unfreeIterator) bool {
 				uf := ufseg.ValuePtr()
-				if uf.refs != 0 {
-					panic(fmt.Sprintf("waste pages %v have unexpected refcount %d during recycling of %v\n%s", ufseg.Range(), uf.refs, fr, f.stringLocked()))
+				if uf.refs != 0 || uf.lower >= 0 {
+					panic(fmt.Sprintf("waste pages %v have unexpected state %+v during recycling of %v\n%s", ufseg.Range(), *uf, fr, f.stringLocked()))
 				}
 				uf.refs = 1
 				return true
 			})
+			if alloc.fms != nil {
+				f.addFileMappingLocked(alloc.fms, alloc.mr, fr.Start)
+			}
 			// These pages should all be unknown-commitment or known-committed;
 			// mark them unknown-commitment, for consistency with non-recycling
 			// allocations (below).
@@ -907,7 +1037,10 @@ retryFree:
 			End:   ufgap.End(),
 		}
 	}
-	unfree.Insert(ufgap, fr, unfreeInfo{refs: 1})
+	unfree.Insert(ufgap, fr, unfreeInfo{refs: 1, lower: -1})
+	if alloc.fms != nil {
+		f.addFileMappingLocked(alloc.fms, alloc.mr, fr.Start)
+	}
 	// These pages should all be known-decommitted; mark them
 	// unknown-commitment, since they can be concurrently committed by the
 	// allocation's users at any time until deallocation.
@@ -915,7 +1048,7 @@ retryFree:
 	// If alloc.willCommit is true, we expect these pages to become committed
 	// in the near future; mark them unknown-commitment anyway, since marking
 	// them committed prematurely makes them more likely to be saved even if
-	// zeroed, unless SaveOpts.ExcludeCommittedZeroPages is enabled.
+	// zeroed, unless SaveOpts.ZeroPagesScan is ZeroPagesScanAll.
 	f.memAcct.InsertRange(fr, memAcctInfo{
 		kind:           alloc.opts.Kind,
 		memCgID:        alloc.opts.MemCgID,
@@ -1181,15 +1314,22 @@ func tryPopulate(b safemem.Block) bool {
 //   - fr.Start and fr.End must be page-aligned.
 //   - fr.Length() > 0.
 //   - At least one reference must be held on all pages in fr.
+//   - All pages in fr must reside in the upper layer.
 func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
+	}
+	if f.preserveUpperOnExit.Load() {
+		return
 	}
 
 	f.decommitOrManuallyZero(fr)
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.haveLowers && f.rangeHasLowerLocked(fr) {
+		panic(fmt.Sprintf("Decommit(%v) called on lower-layer pages", fr))
+	}
 	f.memAcct.MutateFullRange(fr, func(maseg memAcctIterator) bool {
 		ma := maseg.ValuePtr()
 		if ma.knownCommitted {
@@ -1362,7 +1502,34 @@ func (f *MemoryFile) AddFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint6
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.incRefLocked(fr)
-	return false
+	f.addFileMappingLocked(fms, mr, offset)
+	return f.haveLowers && f.rangeHasLowerLocked(fr)
+}
+
+// RestoreFileMapping re-registers a mapping from offsets mr in fms to offsets
+// [offset, offset+mr.Length()) in f during restore, without incrementing page
+// reference counts (which are restored from MemoryFile metadata).
+//
+// If readOnly is true, the mapping is initially read-only in the sense of
+// memmap.FileMappingSpace.BeginFileMappingReadOnly.
+func (f *MemoryFile) RestoreFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64) bool {
+	if !mr.WellFormed() || mr.Length() == 0 || !hostarch.IsPageAligned(mr.Start) || !hostarch.IsPageAligned(mr.End) || !hostarch.IsPageAligned(offset) {
+		panic(fmt.Sprintf("invalid mapping: mr=%v offset=%#x", mr, offset))
+	}
+	fr := memmap.FileRange{offset, offset + mr.Length()}
+	if !fr.WellFormed() {
+		panic(fmt.Sprintf("invalid file range: %v", fr))
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.addFileMappingLocked(fms, mr, offset)
+	if !f.metadataLoaded {
+		// LoadFrom will invoke BeginFileMappingReadOnly on any lower-layer
+		// ranges once metadata is imported.
+		return false
+	}
+	return f.haveLowers && f.rangeHasLowerLocked(fr)
 }
 
 // RemoveFileMapping implements memmap.File.RemoveFileMapping.
@@ -1375,7 +1542,10 @@ func (f *MemoryFile) RemoveFileMapping(fms memmap.FileMappingSpace, mr memmap.Ui
 		panic(fmt.Sprintf("invalid file range: %v", fr))
 	}
 
-	f.decRef(fr)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removeFileMappingLocked(fms, mr, offset)
+	f.decRefLocked(fr)
 }
 
 // PinPages implements memmap.File.PinPages.
@@ -1386,7 +1556,11 @@ func (f *MemoryFile) PinPages(fr memmap.FileRange, memCgID uint32) error {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.haveLowers && f.rangeHasLowerLocked(fr) {
+		return memmap.CallMakeFileMappingsWritableError{}
+	}
 	f.incRefLocked(fr)
+	f.pagePins += fr.Length() >> hostarch.PageShift
 	return nil
 }
 
@@ -1396,12 +1570,301 @@ func (f *MemoryFile) UnpinPages(fr memmap.FileRange) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
-	f.decRef(fr)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	npages := fr.Length() >> hostarch.PageShift
+	if f.pagePins < npages {
+		panic(fmt.Sprintf("UnpinPages(%v) underflowed pagePins=%d", fr, f.pagePins))
+	}
+	f.pagePins -= npages
+	f.decRefLocked(fr)
+}
+
+type copyUpRange struct {
+	fr    memmap.FileRange
+	lower int
 }
 
 // MakeFileMappingsWritable implements memmap.File.MakeFileMappingsWritable.
+//
+// +checklocksexclude:f.copyUpMu
+// +checklocksexclude:f.mu
 func (f *MemoryFile) MakeFileMappingsWritable(required, optional memmap.FileRange) error {
+	if !required.WellFormed() || required.Length() == 0 || !optional.IsSupersetOf(required) || !hostarch.IsPageAligned(required.Start) || !hostarch.IsPageAligned(required.End) || !hostarch.IsPageAligned(optional.Start) || !hostarch.IsPageAligned(optional.End) {
+		panic(fmt.Sprintf("invalid ranges: required=%v optional=%v", required, optional))
+	}
+	if !f.haveLowers {
+		return nil
+	}
+
+	f.copyUpMu.Lock()
+	defer f.copyUpMu.Unlock()
+
+	f.mu.Lock()
+	fileSize := uint64(len(f.chunksLoad())) * chunkSize
+	if required.Start >= fileSize {
+		f.mu.Unlock()
+		return nil
+	}
+	if optional.End > fileSize {
+		optional.End = fileSize
+	}
+	if required.End > fileSize {
+		required.End = fileSize
+	}
+
+	var (
+		copyRanges []copyUpRange
+		usedRanges []memmap.FileRange
+	)
+	addUsedRange := func(r memmap.FileRange) {
+		if n := len(usedRanges); n > 0 && usedRanges[n-1].End == r.Start {
+			usedRanges[n-1].End = r.End
+			return
+		}
+		usedRanges = append(usedRanges, r)
+	}
+	addCopyRange := func(r memmap.FileRange, lower int) {
+		if n := len(copyRanges); n > 0 && copyRanges[n-1].lower == lower && copyRanges[n-1].fr.End == r.Start {
+			copyRanges[n-1].fr.End = r.End
+			return
+		}
+		copyRanges = append(copyRanges, copyUpRange{fr: r, lower: lower})
+	}
+
+	chunks := f.chunksLoad()
+	chunkStart := required.Start &^ chunkMask
+	chunkIdx := int(required.Start / chunkSize)
+	for chunkStart < required.End {
+		chunkEnd := chunkStart + chunkSize
+		chunkBounds := memmap.FileRange{Start: chunkStart, End: chunkEnd}
+		chunk := &chunks[chunkIdx]
+		chunkReq := required.Intersect(chunkBounds)
+		chunkOpt := optional.Intersect(chunkBounds)
+		shift := f.copyUpSmallAlignShift
+		if chunk.huge {
+			shift = f.copyUpHugeAlignShift
+		}
+		targetFR := alignFileRangeInBounds(chunkReq, chunkOpt, shift)
+		unfree := &f.unfreeSmall
+		if chunk.huge {
+			unfree = &f.unfreeHuge
+		}
+		for ufseg := unfree.LowerBoundSegment(targetFR.Start); ufseg.Ok() && ufseg.Start() < targetFR.End; ufseg = ufseg.NextSegment() {
+			uf := ufseg.ValuePtr()
+			if uf.refs == 0 {
+				continue
+			}
+			subFR := ufseg.Range().Intersect(targetFR)
+			addUsedRange(subFR)
+			if uf.lower >= 0 {
+				addCopyRange(subFR, uf.lower)
+			}
+		}
+		chunkStart = chunkEnd
+		chunkIdx++
+	}
+
+	if len(copyRanges) == 0 {
+		if len(usedRanges) == 0 {
+			f.mu.Unlock()
+			return nil
+		}
+		endMappings := f.collectFileMappingsLocked(usedRanges)
+		f.mu.Unlock()
+		for _, m := range endMappings {
+			m.fms.EndFileMappingReadOnly(m.mr, f, m.fr)
+		}
+		return nil
+	}
+
+	// Hold temporary references on all ranges being copied up so they cannot
+	// become waste while f.mu is unlocked, and collect only mappings covering
+	// lower-layer ranges so already-upper-layer neighbors remain writable.
+	copyFRs := make([]memmap.FileRange, 0, len(copyRanges))
+	for _, cr := range copyRanges {
+		f.incRefLocked(cr.fr)
+		if n := len(copyFRs); n > 0 && copyFRs[n-1].End == cr.fr.Start {
+			copyFRs[n-1].End = cr.fr.End
+		} else {
+			copyFRs = append(copyFRs, cr.fr)
+		}
+	}
+	beginMappings := f.collectFileMappingsLocked(copyFRs)
+	f.mu.Unlock()
+
+	dropTempRefs := func() {
+		for _, cr := range copyRanges {
+			f.decRef(cr.fr)
+		}
+	}
+
+	for _, m := range beginMappings {
+		if err := m.fms.BeginFileMappingReadOnly(m.mr, f, m.fr); err != nil {
+			dropTempRefs()
+			return err
+		}
+	}
+
+	// Copy data from lower layers to the upper layer.
+	for _, cr := range copyRanges {
+		var copyErr error
+		f.forEachChunk(cr.fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+			src := chunk.lowerSliceAt(cr.lower, chunkFR)
+			dst := chunk.sliceAt(chunkFR)
+			if f.opts.DiskBackedFile {
+				if _, err := safemem.CopySeq(
+					safemem.BlockSeqOf(safemem.BlockFromUnsafeSlice(dst)),
+					safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)),
+				); err != nil {
+					copyErr = err
+					return false
+				}
+			} else {
+				copy(dst, src)
+			}
+			return true
+		})
+		if copyErr != nil {
+			dropTempRefs()
+			return copyErr
+		}
+	}
+
+	// Transition copied ranges to the upper layer.
+	f.mu.Lock()
+	for _, cr := range copyRanges {
+		f.forEachChunk(cr.fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+			unfree := &f.unfreeSmall
+			if chunk.huge {
+				unfree = &f.unfreeHuge
+			}
+			unfree.MutateFullRange(chunkFR, func(ufseg unfreeIterator) bool {
+				ufseg.ValuePtr().lower = -1
+				return true
+			})
+			return true
+		})
+	}
+	endMappings := f.collectFileMappingsLocked(usedRanges)
+	f.mu.Unlock()
+
+	for _, m := range endMappings {
+		m.fms.EndFileMappingReadOnly(m.mr, f, m.fr)
+	}
+	dropTempRefs()
 	return nil
+}
+
+func alignFileRangeInBounds(req, bounds memmap.FileRange, shift uint8) memmap.FileRange {
+	if shift >= 64 {
+		return bounds
+	}
+	mask := (uint64(1) << shift) - 1
+	start := max(req.Start&^mask, bounds.Start)
+	end := bounds.End
+	if alignedEnd := (req.End + mask) &^ mask; alignedEnd >= req.End && alignedEnd < end {
+		end = alignedEnd
+	}
+	return memmap.FileRange{Start: start, End: end}
+}
+
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) rangeHasLowerLocked(fr memmap.FileRange) bool {
+	hasLower := false
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		unfree := &f.unfreeSmall
+		if chunk.huge {
+			unfree = &f.unfreeHuge
+		}
+		for ufseg := unfree.LowerBoundSegment(chunkFR.Start); ufseg.Ok() && ufseg.Start() < chunkFR.End; ufseg = ufseg.NextSegment() {
+			if uf := ufseg.ValuePtr(); uf.refs > 0 && uf.lower >= 0 {
+				hasLower = true
+				return false
+			}
+		}
+		return true
+	})
+	return hasLower
+}
+
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) forEachUsedLayerRangeLocked(fr memmap.FileRange, fn func(segFR memmap.FileRange, lower int) bool) {
+	var (
+		havePending bool
+		pendingFR   memmap.FileRange
+		pendingLow  int
+	)
+	emit := func(r memmap.FileRange, lower int) bool {
+		if !havePending {
+			havePending = true
+			pendingFR = r
+			pendingLow = lower
+			return true
+		}
+		if pendingLow == lower && pendingFR.End == r.Start {
+			pendingFR.End = r.End
+			return true
+		}
+		if !fn(pendingFR, pendingLow) {
+			havePending = false
+			return false
+		}
+		pendingFR = r
+		pendingLow = lower
+		return true
+	}
+
+	stopped := false
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		unfree := &f.unfreeSmall
+		if chunk.huge {
+			unfree = &f.unfreeHuge
+		}
+		cur := chunkFR.Start
+		for ufseg := unfree.LowerBoundSegment(chunkFR.Start); ufseg.Ok() && ufseg.Start() < chunkFR.End; ufseg = ufseg.NextSegment() {
+			segFR := ufseg.Range().Intersect(chunkFR)
+			if cur < segFR.Start {
+				if !emit(memmap.FileRange{Start: cur, End: segFR.Start}, -1) {
+					stopped = true
+					return false
+				}
+			}
+			lower := ufseg.ValuePtr().lower
+			if ufseg.ValuePtr().refs == 0 {
+				lower = -1
+			}
+			if !emit(segFR, lower) {
+				stopped = true
+				return false
+			}
+			cur = segFR.End
+		}
+		if cur < chunkFR.End {
+			if !emit(memmap.FileRange{Start: cur, End: chunkFR.End}, -1) {
+				stopped = true
+				return false
+			}
+		}
+		return true
+	})
+	if !stopped && havePending {
+		fn(pendingFR, pendingLow)
+	}
+}
+
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) forEachUpperSubrangeLocked(fr memmap.FileRange, fn func(memmap.FileRange)) {
+	if !f.haveLowers {
+		fn(fr)
+		return
+	}
+	f.forEachUsedLayerRangeLocked(fr, func(segFR memmap.FileRange, lower int) bool {
+		if lower < 0 {
+			fn(segFR)
+		}
+		return true
+	})
 }
 
 // Preconditions: f.mu must be locked.
@@ -1426,7 +1889,14 @@ func (f *MemoryFile) incRefLocked(fr memmap.FileRange) {
 func (f *MemoryFile) decRef(fr memmap.FileRange) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.decRefLocked(fr)
+}
 
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) decRefLocked(fr memmap.FileRange) {
+	if f.preserveUpperOnExit.Load() {
+		return
+	}
 	haveWaste := false
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		unwaste := &f.unwasteSmall
@@ -1442,6 +1912,7 @@ func (f *MemoryFile) decRef(fr memmap.FileRange) {
 			}
 			uf.refs--
 			if uf.refs == 0 {
+				uf.lower = -1
 				// Mark these pages as waste.
 				wasteFR := ufseg.Range()
 				unwaste.RemoveFullRange(wasteFR)
@@ -1674,6 +2145,128 @@ func (f *MemoryFile) MapInternal(required, optional memmap.FileRange, at hostarc
 		fr, err = amfl.resolveLoadedRange(required, optional, true /* alignOnlyIfFullOptional */)
 		if err != nil {
 			return 0, safemem.BlockSeq{}, err
+		}
+	}
+
+	if f.haveLowers {
+		reqPages := memmap.FileRange{
+			Start: hostarch.PageRoundDown(required.Start),
+			End:   hostarch.MustPageRoundUp(required.End),
+		}
+		optPages := memmap.FileRange{
+			Start: hostarch.PageRoundDown(fr.Start),
+			End:   hostarch.MustPageRoundUp(fr.End),
+		}
+		f.mu.Lock()
+		if at.Write {
+			hasLowerInReq := false
+			f.forEachUsedLayerRangeLocked(optPages, func(segFR memmap.FileRange, lower int) bool {
+				if lower < 0 {
+					return true
+				}
+				if segFR.Overlaps(reqPages) {
+					hasLowerInReq = true
+					return false
+				}
+				if segFR.End <= reqPages.Start {
+					if segFR.End > fr.Start {
+						fr.Start = segFR.End
+					}
+				} else if segFR.Start >= reqPages.End {
+					if segFR.Start < fr.End {
+						fr.End = segFR.Start
+					}
+					return false
+				}
+				return true
+			})
+			f.mu.Unlock()
+			if hasLowerInReq {
+				return 0, safemem.BlockSeq{}, memmap.CallMakeFileMappingsWritableError{}
+			}
+		} else {
+			var (
+				haveFirst  bool
+				firstBlock safemem.Block
+				moreBlocks []safemem.Block
+			)
+			addSlice := func(bs []byte) {
+				b := safemem.BlockFromSafeSlice(bs)
+				if !haveFirst {
+					haveFirst = true
+					firstBlock = b
+					return
+				}
+				if moreBlocks == nil {
+					moreBlocks = []safemem.Block{firstBlock, b}
+				} else {
+					moreBlocks = append(moreBlocks, b)
+				}
+			}
+			f.forEachChunk(optPages, func(chunk *chunkInfo, chunkOptPages memmap.FileRange) bool {
+				unfree := &f.unfreeSmall
+				if chunk.huge {
+					unfree = &f.unfreeHuge
+				}
+				var (
+					haveRun bool
+					runFR   memmap.FileRange
+					runLow  int
+				)
+				flushRun := func() {
+					if !haveRun {
+						return
+					}
+					subFR := runFR.Intersect(fr)
+					if subFR.Length() != 0 {
+						if runLow < 0 {
+							addSlice(chunk.sliceAt(subFR))
+						} else {
+							addSlice(chunk.lowerSliceAt(runLow, subFR))
+						}
+					}
+					haveRun = false
+				}
+				addRun := func(r memmap.FileRange, lower int) {
+					if !haveRun {
+						haveRun = true
+						runFR = r
+						runLow = lower
+						return
+					}
+					if runLow == lower && runFR.End == r.Start {
+						runFR.End = r.End
+						return
+					}
+					flushRun()
+					haveRun = true
+					runFR = r
+					runLow = lower
+				}
+				cur := chunkOptPages.Start
+				for ufseg := unfree.LowerBoundSegment(chunkOptPages.Start); ufseg.Ok() && ufseg.Start() < chunkOptPages.End; ufseg = ufseg.NextSegment() {
+					segFR := ufseg.Range().Intersect(chunkOptPages)
+					if cur < segFR.Start {
+						addRun(memmap.FileRange{Start: cur, End: segFR.Start}, -1)
+					}
+					lower := ufseg.ValuePtr().lower
+					if ufseg.ValuePtr().refs == 0 {
+						lower = -1
+					}
+					addRun(segFR, lower)
+					cur = segFR.End
+				}
+				if cur < chunkOptPages.End {
+					addRun(memmap.FileRange{Start: cur, End: chunkOptPages.End}, -1)
+				}
+				flushRun()
+				return true
+			})
+			f.mu.Unlock()
+			if moreBlocks != nil {
+				return fr.Start, safemem.BlockSeqFromSlice(moreBlocks), nil
+			}
+			return fr.Start, safemem.BlockSeqOf(firstBlock), nil
 		}
 	}
 
@@ -1970,6 +2563,8 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 				}
 				// Update pages overlapping commitFR, but don't mark ranges as
 				// committed if they might have raced with decommit.
+				// updateUsageLocked is only called under
+				// MemoryAccountingCommitted, where f.haveLowers is false.
 				for maseg.Ok() && maseg.Start() < commitFR.End {
 					if ma := maseg.ValuePtr(); !ma.wasteOrReleasing && !ma.knownCommitted && ma.commitSeq <= lastCommitSeq {
 						maseg = f.memAcct.Isolate(maseg, commitFR)
@@ -1978,10 +2573,11 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 						ma.knownCommitted = true
 						ma.commitSeq = 0
 						f.knownCommittedBytes += amount
-						if f.opts.MemoryAccounting == MemoryAccountingCommitted {
-							usage.MemoryAccounting.Inc(amount, ma.kind, ma.memCgID)
-						}
+						usage.MemoryAccounting.Inc(amount, ma.kind, ma.memCgID)
 						changedAny = true
+					}
+					if maseg.End() > commitFR.End {
+						break
 					}
 					maseg = maseg.NextSegment()
 				}
@@ -2061,15 +2657,117 @@ func (f *MemoryFile) DataFDs(required, optional memmap.FileRange, at hostarch.Ac
 			return memmap.FDRangeSeq{}, err
 		}
 	}
-	return memmap.FDRangeSeqOf(memmap.FDRange{
-		FD:        int(f.file.Fd()),
-		FileRange: fr,
-	}), nil
+
+	if !f.haveLowers {
+		return memmap.FDRangeSeqOf(memmap.FDRange{
+			FD:        int(f.file.Fd()),
+			FileRange: fr,
+		}), nil
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if at.Write {
+		clamped := fr
+		hasLowerInReq := false
+		f.forEachUsedLayerRangeLocked(fr, func(segFR memmap.FileRange, lower int) bool {
+			if lower < 0 {
+				return true
+			}
+			if segFR.Overlaps(required) {
+				hasLowerInReq = true
+				return false
+			}
+			if segFR.End <= required.Start {
+				if segFR.End > clamped.Start {
+					clamped.Start = segFR.End
+				}
+			} else if segFR.Start >= required.End {
+				if segFR.Start < clamped.End {
+					clamped.End = segFR.Start
+				}
+				return false
+			}
+			return true
+		})
+		if hasLowerInReq {
+			return memmap.FDRangeSeq{}, memmap.CallMakeFileMappingsWritableError{}
+		}
+		return memmap.FDRangeSeqOf(memmap.FDRange{
+			FD:        int(f.file.Fd()),
+			FileRange: clamped,
+		}), nil
+	}
+
+	var (
+		haveCur bool
+		cur     memmap.FDRange
+		haveOne bool
+		first   memmap.FDRange
+		more    []memmap.FDRange
+	)
+	emitFDR := func(fdr memmap.FDRange) {
+		if !haveOne {
+			haveOne = true
+			first = fdr
+			return
+		}
+		if more == nil {
+			more = []memmap.FDRange{first, fdr}
+		} else {
+			more = append(more, fdr)
+		}
+	}
+	f.forEachUsedLayerRangeLocked(fr, func(segFR memmap.FileRange, lower int) bool {
+		fd := int(f.file.Fd())
+		if lower >= 0 {
+			fd = int(f.lowers[lower].file.Fd())
+		}
+		if !haveCur {
+			haveCur = true
+			cur = memmap.FDRange{FD: fd, FileRange: segFR}
+			return true
+		}
+		if cur.FD == fd && cur.End == segFR.Start {
+			cur.End = segFR.End
+			return true
+		}
+		if cur.End <= required.Start {
+			// Discard ranges entirely preceding required that have a different
+			// FD from required.Start.
+			cur = memmap.FDRange{FD: fd, FileRange: segFR}
+			return true
+		}
+		emitFDR(cur)
+		if cur.End >= required.End {
+			haveCur = false
+			return false
+		}
+		cur = memmap.FDRange{FD: fd, FileRange: segFR}
+		return true
+	})
+	if haveCur && cur.End > required.Start {
+		emitFDR(cur)
+	}
+	if more != nil {
+		return memmap.FDRangeSeqFromSlice(more), nil
+	}
+	return memmap.FDRangeSeqOf(first), nil
 }
 
 // FDs implements memmap.File.FDs.
 func (f *MemoryFile) FDs() []int {
-	return []int{int(f.file.Fd())}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fds := make([]int, 0, 1+len(f.lowers))
+	if f.file != nil {
+		fds = append(fds, int(f.file.Fd()))
+	}
+	for _, ll := range f.lowers {
+		fds = append(fds, int(ll.file.Fd()))
+	}
+	return fds
 }
 
 // IsDiskBacked returns true if f is backed by a file on disk.
@@ -2260,4 +2958,160 @@ func (evictableRangeSetFunctions) Merge(_ EvictableRange, _ evictableRangeSetVal
 
 func (evictableRangeSetFunctions) Split(_ EvictableRange, _ evictableRangeSetValue, _ uint64) (evictableRangeSetValue, evictableRangeSetValue) {
 	return evictableRangeSetValue{}, evictableRangeSetValue{}
+}
+
+// fileMapping is an entry in fileMappingSet's value slice.
+//
+// +stateify savable
+type fileMapping struct {
+	fms     memmap.FileMappingSpace `state:"nosave"`
+	mrStart uint64
+}
+
+type fileMappingRange struct {
+	fms memmap.FileMappingSpace
+	mr  memmap.Uint64Range
+	fr  memmap.FileRange
+}
+
+type fileMappingSetFunctions struct{}
+
+func (fileMappingSetFunctions) MinKey() uint64 {
+	return 0
+}
+
+func (fileMappingSetFunctions) MaxKey() uint64 {
+	return math.MaxUint64
+}
+
+func (fileMappingSetFunctions) ClearValue(val *[]fileMapping) {
+	*val = nil
+}
+
+func (fileMappingSetFunctions) Merge(fr1 memmap.FileRange, val1 []fileMapping, _ memmap.FileRange, val2 []fileMapping) ([]fileMapping, bool) {
+	if len(val1) != len(val2) {
+		return nil, false
+	}
+	len1 := fr1.Length()
+	for i := range val1 {
+		if val1[i].fms != val2[i].fms || val1[i].mrStart+len1 != val2[i].mrStart {
+			return nil, false
+		}
+	}
+	return val1, true
+}
+
+func (fileMappingSetFunctions) Split(fr memmap.FileRange, val []fileMapping, split uint64) ([]fileMapping, []fileMapping) {
+	delta := split - fr.Start
+	val2 := make([]fileMapping, len(val))
+	for i, e := range val {
+		val2[i] = fileMapping{
+			fms:     e.fms,
+			mrStart: e.mrStart + delta,
+		}
+	}
+	return val, val2
+}
+
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) addFileMappingLocked(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64) {
+	if f.opts.MemoryAccounting == MemoryAccountingCommitted {
+		return
+	}
+	fr := memmap.FileRange{Start: offset, End: offset + mr.Length()}
+	seg, gap := f.fileMappings.Find(fr.Start)
+	for {
+		switch {
+		case seg.Ok() && seg.Start() < fr.End:
+			seg = f.fileMappings.Isolate(seg, fr)
+			mrOff := mr.Start + (seg.Start() - fr.Start)
+			old := seg.Value()
+			updated := make([]fileMapping, len(old)+1)
+			copy(updated, old)
+			updated[len(old)] = fileMapping{fms: fms, mrStart: mrOff}
+			*seg.ValuePtr() = updated
+			seg, gap = seg.NextNonEmpty()
+		case gap.Ok() && gap.Start() < fr.End:
+			insFR := gap.Range().Intersect(fr)
+			mrOff := mr.Start + (insFR.Start - fr.Start)
+			seg = f.fileMappings.Insert(gap, insFR, []fileMapping{{fms: fms, mrStart: mrOff}})
+			seg, gap = seg.NextNonEmpty()
+		default:
+			f.fileMappings.MergeInsideRange(fr)
+			f.fileMappings.MergeOutsideRange(fr)
+			return
+		}
+	}
+}
+
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) removeFileMappingLocked(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64) {
+	if f.opts.MemoryAccounting == MemoryAccountingCommitted {
+		return
+	}
+	fr := memmap.FileRange{Start: offset, End: offset + mr.Length()}
+	for seg := f.fileMappings.LowerBoundSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; {
+		seg = f.fileMappings.Isolate(seg, fr)
+		mrOff := mr.Start + (seg.Start() - fr.Start)
+		old := seg.Value()
+		idx := -1
+		for i, e := range old {
+			if e.fms == fms && e.mrStart == mrOff {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			seg = seg.NextSegment()
+			continue
+		}
+		if len(old) == 1 {
+			seg = f.fileMappings.Remove(seg).NextSegment()
+			continue
+		}
+		updated := make([]fileMapping, 0, len(old)-1)
+		updated = append(updated, old[:idx]...)
+		updated = append(updated, old[idx+1:]...)
+		*seg.ValuePtr() = updated
+		seg = seg.NextSegment()
+	}
+	f.fileMappings.MergeInsideRange(fr)
+	f.fileMappings.MergeOutsideRange(fr)
+}
+
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) collectFileMappingsLocked(frs []memmap.FileRange) []fileMappingRange {
+	var out []fileMappingRange
+	for _, fr := range frs {
+		for seg := f.fileMappings.LowerBoundSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; seg = seg.NextSegment() {
+			subFR := seg.Range().Intersect(fr)
+			delta := subFR.Start - seg.Start()
+			for _, e := range seg.Value() {
+				subMR := memmap.Uint64Range{
+					Start: e.mrStart + delta,
+					End:   e.mrStart + delta + subFR.Length(),
+				}
+				merged := false
+				for i := len(out) - 1; i >= 0; i-- {
+					if out[i].fr.End < subFR.Start {
+						break
+					}
+					if out[i].fms == e.fms && out[i].mr.End == subMR.Start && out[i].fr.End == subFR.Start {
+						out[i].mr.End = subMR.End
+						out[i].fr.End = subFR.End
+						merged = true
+						break
+					}
+				}
+				if !merged {
+					out = append(out, fileMappingRange{
+						fms: e.fms,
+						mr:  subMR,
+						fr:  subFR,
+					})
+				}
+			}
+		}
+	}
+	return out
 }

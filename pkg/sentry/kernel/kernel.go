@@ -41,6 +41,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -473,6 +474,10 @@ type Kernel struct {
 	// +checklocks:checkpointMu
 	checkpointGen CheckpointGeneration
 
+	// lastSavedMFLayers holds the ordered layer IDs written for each MemoryFile
+	// during the most recent SaveTo call.
+	lastSavedMFLayers atomic.Pointer[map[checkpoint.ResourceID][]string] `state:"nosave"`
+
 	// SaveRestoreExecConfig stores configuration options for the save/restore
 	// exec binary.
 	SaveRestoreExecConfig *SaveRestoreExecConfig
@@ -761,7 +766,8 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	return nil
 }
 
-// quiescePausedAnd runs f with kernel timers and CPU-clock updates paused.
+// quiescePausedAnd runs f with kernel timers and CPU-clock updates paused. If
+// resume is true, timers and CPU-clock updates are resumed before returning.
 // f runs synchronously with k.extMu held and must not release or reacquire it.
 //
 // Preconditions: The kernel must be paused throughout the call.
@@ -769,7 +775,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 // +checklocksexclude:k.extMu
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
-func (k *Kernel) quiescePausedAnd(ctx context.Context, f func() error) error {
+func (k *Kernel) quiescePausedAnd(ctx context.Context, resume bool, f func() error) error {
 	// Do not allow other Kernel methods to affect it while it's being saved.
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
@@ -778,9 +784,12 @@ func (k *Kernel) quiescePausedAnd(ctx context.Context, f func() error) error {
 	fdnotifier.Pause()
 	defer fdnotifier.Resume()
 
-	// Stop time.
+	// Stop time. Do not resume Timekeeper VDSO updates if exiting after save,
+	// since that mutates VDSOParamPage in MemoryFile after saving.
 	k.pauseTimeLocked(ctx)
-	defer k.resumeTimeLocked(ctx)
+	if resume {
+		defer k.resumeTimeLocked(ctx)
+	}
 
 	// Evict all evictable MemoryFile allocations.
 	k.mf.StartEvictions()
@@ -829,12 +838,13 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
 	stateFileCleanup := cleanup.Make(func() { stateFile.Close() })
 	defer stateFileCleanup.Clean()
 
-	parallelMFSave := pagesMetadata != nil
 	var pagesCleanup cleanup.Cleanup
-	if parallelMFSave {
+	if pagesMetadata != nil {
 		pagesCleanup.Add(func() {
 			pagesMetadata.Close()
-			pagesFile.Close()
+			if pagesFile != nil {
+				pagesFile.Close()
+			}
 		})
 	}
 	defer pagesCleanup.Clean()
@@ -847,7 +857,7 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
 	}
 	defer fsCleanup.Clean()
 
-	return k.quiescePausedAnd(ctx, func() error {
+	return k.quiescePausedAnd(ctx, resume, func() error {
 		if graphEngine != nil {
 			prevGraphEngine := state.GraphEngineEnabled()
 			state.EnableGraphEngine(*graphEngine)
@@ -967,6 +977,35 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		if mfSaveErr != nil {
 			return mfSaveErr
 		}
+		if pagesFile == nil && resume {
+			// Push new upper layers after state.Save finishes reading the
+			// kernel object graph, since PushUpperLayers marks mappings
+			// read-only in MemoryManagers and Mappables.
+			savedLayers := k.SavedMemoryFileLayers()
+			targets := make([]pgalloc.PushUpperLayerTarget, 0, 1+len(mfsToSaveActual))
+			addTarget := func(id checkpoint.ResourceID, mf *pgalloc.MemoryFile) error {
+				ids := savedLayers[id]
+				if len(ids) == 0 {
+					return fmt.Errorf("MemoryFile %q has no saved layer IDs", id)
+				}
+				targets = append(targets, pgalloc.PushUpperLayerTarget{
+					MemoryFile:   mf,
+					LowerLayerID: ids[len(ids)-1],
+				})
+				return nil
+			}
+			if err := addTarget(checkpoint.ResourceID{}, k.mf); err != nil {
+				return fmt.Errorf("failed to switch application MemoryFile to new upper layer: %w", err)
+			}
+			for fsID, mf := range mfsToSaveActual {
+				if err := addTarget(fsID, mf); err != nil {
+					return fmt.Errorf("failed to switch private MemoryFile %q to new upper layer: %w", fsID, err)
+				}
+			}
+			if err := pgalloc.PushUpperLayers(targets); err != nil {
+				return fmt.Errorf("failed to switch MemoryFiles to new upper layers: %w", err)
+			}
+		}
 	} else {
 		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume)
 		if mfSaveErr != nil {
@@ -990,12 +1029,27 @@ func (k *Kernel) BeforeResume(ctx context.Context) {
 	k.vfs.BeforeResume(ctx)
 }
 
+// SavedMemoryFileLayers returns the ordered layer IDs written for each
+// MemoryFile during the most recent SaveTo call.
+func (k *Kernel) SavedMemoryFileLayers() map[checkpoint.ResourceID][]string {
+	m := k.lastSavedMFLayers.Load()
+	if m == nil {
+		return nil
+	}
+	res := make(map[checkpoint.ResourceID][]string, len(*m))
+	for id, layers := range *m {
+		res[id] = slices.Clone(layers)
+	}
+	return res
+}
+
 // saveMemoryFiles saves both the application memory file and all MemoryFiles
 // in mfsToSave. If w is non-nil, then pagesMetadata and pagesFile must be nil,
-// and MemoryFile state will be saved to w. Otherwise, pagesMetadata and
-// pagesFile must be non-nil, saveMemoryFiles takes ownership of both
-// pagesMetadata and pagesFile (even if it returns a non-nil error), and
-// MemoryFile state will be saved to pagesMetadata and pagesFile.
+// and MemoryFile state will be saved to w. Otherwise, pagesMetadata must be
+// non-nil, saveMemoryFiles takes ownership of pagesMetadata and (if non-nil)
+// pagesFile (even if it returns a non-nil error), and MemoryFile state will be
+// saved to pagesMetadata and pagesFile (or manual page storage if pagesFile is
+// nil).
 func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume bool) error {
 	memoryStart := time.Now()
 
@@ -1004,12 +1058,32 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	if pagesMetadata != nil {
 		pmw = pagesMetadata
 		pmwCleanup.Add(func() { pagesMetadata.Close() })
+		if pagesFile != nil {
+			pmwCleanup.Add(func() { pagesFile.Close() })
+		}
 	}
 	defer pmwCleanup.Clean()
 
+	pageStorage := pgalloc.PageStorageInline
+	if pagesMetadata != nil {
+		if pagesFile != nil {
+			pageStorage = pgalloc.PageStorageDensePagesFile
+		} else {
+			pageStorage = pgalloc.PageStorageManual
+		}
+	}
+	scanMode := pgalloc.ZeroPagesScanUncommitted
+	privateScanMode := pgalloc.ZeroPagesScanUncommitted
+	if pageStorage == pgalloc.PageStorageManual {
+		scanMode = pgalloc.ZeroPagesScanNone
+		privateScanMode = pgalloc.ZeroPagesScanNone
+	} else if appMFExcludeCommittedZeroPages {
+		scanMode = pgalloc.ZeroPagesScanAll
+	}
 	mfOpts := pgalloc.SaveOpts{
-		ExcludeCommittedZeroPages: appMFExcludeCommittedZeroPages,
-		ExitAfterSaving:           !resume,
+		PageStorage:     pageStorage,
+		ZeroPagesScan:   scanMode,
+		ExitAfterSaving: !resume,
 	}
 	var (
 		asyncPageSaveWg      sync.WaitGroup
@@ -1023,6 +1097,7 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 			defer asyncPageSaveWg.Done()
 			asyncPageSaveErr = err
 		}) // transfers ownership
+		pagesFile = nil
 		if err != nil {
 			return fmt.Errorf("failed to start async pages file saving: %w", err)
 		}
@@ -1038,10 +1113,16 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	}
 	// appMFExcludeCommittedZeroPages is expected to reflect application memory
 	// usage behavior, but not necessarily usage of private MemoryFiles.
-	mfOpts.ExcludeCommittedZeroPages = false
+	mfOpts.ZeroPagesScan = privateScanMode
 	if err := savePrivateMFs(ctx, pmw, mfsToSave, &mfOpts); err != nil {
 		return err
 	}
+	savedLayers := make(map[checkpoint.ResourceID][]string, 1+len(mfsToSave))
+	savedLayers[checkpoint.ResourceID{}] = k.mf.SavedLayers()
+	for fsID, mf := range mfsToSave {
+		savedLayers[fsID] = mf.SavedLayers()
+	}
+	k.lastSavedMFLayers.Store(&savedLayers)
 	if pagesMetadata != nil {
 		// Close pagesMetadata while async MemoryFile saving is in progress to
 		// overlap their latencies.

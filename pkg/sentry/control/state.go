@@ -17,6 +17,7 @@ package control
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fdcollector"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/pipefs"
@@ -91,14 +93,23 @@ func setSaveOpts(o *controlapi.SaveOpts, saveOpts *state.SaveOpts) error {
 }
 
 func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.SaveOpts) error {
+	if o.ExcludePagesFile && !o.HavePagesFile {
+		return fmt.Errorf("ExcludePagesFile requires HavePagesFile")
+	}
 	wantFiles := 1
 	if o.HavePagesFile {
-		wantFiles += 2
+		if o.ExcludePagesFile {
+			wantFiles += 1
+		} else {
+			wantFiles += 2
+		}
 	}
 	fsFilesStart := wantFiles
 	// Each filesystem checkpoint bundle comprises 4 files:
 	// manifest, multi-tar archive, pages metadata, and pages file.
 	wantFiles += 4 * len(o.SplitFSCheckpointPaths)
+	newUpperStart := wantFiles
+	wantFiles += len(o.NewUpperLayerResourceIDs)
 	if gotFiles := len(o.Files); gotFiles != wantFiles {
 		return fmt.Errorf("got %d files, wanted %d", gotFiles, wantFiles)
 	}
@@ -122,11 +133,13 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 		// compressio.Writer or compressio.NewSimpleWriter().
 		saveOpts.PagesMetadata = stateio.NewBufioWriteCloser(pagesMetadataFile)
 
-		pagesFileFD, err := unix.Dup(int(o.Files[2].Fd()))
-		if err != nil {
-			return err
+		if !o.ExcludePagesFile {
+			pagesFileFD, err := unix.Dup(int(o.Files[2].Fd()))
+			if err != nil {
+				return err
+			}
+			saveOpts.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
 		}
-		saveOpts.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
 	}
 
 	if len(o.SplitFSCheckpointPaths) > 0 {
@@ -158,6 +171,20 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 				return err
 			}
 			bundle.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
+		}
+	}
+
+	if len(o.NewUpperLayerResourceIDs) > 0 {
+		saveOpts.NewUpperLayerFiles = make(map[checkpoint.ResourceID]*os.File, len(o.NewUpperLayerResourceIDs))
+		for i, resID := range o.NewUpperLayerResourceIDs {
+			if _, dup := saveOpts.NewUpperLayerFiles[resID]; dup {
+				return fmt.Errorf("duplicate NewUpperLayerResourceID %q", resID)
+			}
+			f, err := o.ReleaseFD(newUpperStart + i)
+			if err != nil {
+				return err
+			}
+			saveOpts.NewUpperLayerFiles[resID] = f.ReleaseToFile("upper-layer")
 		}
 	}
 	return nil

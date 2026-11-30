@@ -95,6 +95,9 @@ func TestFromFlags(t *testing.T) {
 	if err := testFlags.Lookup("app-memory-file-dir").Value.Set("/dev/shm/appmem"); err != nil {
 		t.Errorf("Flag set: %v", err)
 	}
+	if err := testFlags.Lookup("memory-file-copy-up-align-shift").Value.Set("14"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
 	if err := testFlags.Lookup("overlay2").Value.Set("root:self,keep-filestore"); err != nil {
 		t.Errorf("Flag set: %v", err)
 	}
@@ -108,6 +111,9 @@ func TestFromFlags(t *testing.T) {
 	}
 	if want := "/dev/shm/appmem"; c.AppMemoryFileDir != want {
 		t.Errorf("AppMemoryFileDir=%q, want: %q", c.AppMemoryFileDir, want)
+	}
+	if want := 14; c.MemoryFileCopyUpAlignShift != want {
+		t.Errorf("MemoryFileCopyUpAlignShift=%d, want: %d", c.MemoryFileCopyUpAlignShift, want)
 	}
 	if !c.GetOverlay2().KeepFilestore() {
 		t.Errorf("GetOverlay2().KeepFilestore()=false, want true")

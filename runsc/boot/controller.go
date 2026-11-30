@@ -32,9 +32,11 @@ import (
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
+	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
@@ -343,12 +345,27 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
 }
 
 // Checkpoint pauses a sandbox and saves its state.
-func (cm *containerManager) Checkpoint(o *controlapi.SaveOpts, _ *struct{}) error {
+func (cm *containerManager) Checkpoint(o *controlapi.SaveOpts, reply *controlapi.SaveReply) error {
 	log.Debugf("containerManager.Checkpoint")
 	o.RunscVersion = version.Version()
 	cm.l.lifecycleCPUs.hold()
 	defer cm.l.lifecycleCPUs.release()
-	return cm.l.save(o)
+	if err := cm.l.save(o); err != nil {
+		return err
+	}
+	if reply != nil {
+		saved := cm.l.k.SavedMemoryFileLayers()
+		if len(saved) > 0 {
+			reply.SavedLayers = make([]controlapi.SavedMemoryFileLayers, 0, len(saved))
+			for id, layerIDs := range saved {
+				reply.SavedLayers = append(reply.SavedLayers, controlapi.SavedMemoryFileLayers{
+					ResourceID: id,
+					LayerIDs:   layerIDs,
+				})
+			}
+		}
+	}
+	return nil
 }
 
 // PortForward initiates a port forward to the container.
@@ -405,7 +422,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		// limit.
 		readerCPUs = cm.l.root.applicationCores
 	}
-	stateFile, pagesMetadata, pagesFile, err := getRestoreReaders(o, readerCPUs)
+	stateFile, pagesMetadata, pagesFile, nextIdx, err := getRestoreReaders(o, readerCPUs)
 	if err != nil {
 		return err
 	}
@@ -422,6 +439,33 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	}()
 	timer.Reached("got restore readers")
 
+	var layersMap map[checkpoint.ResourceID][]pgalloc.LoadLayer
+	var closeLayersCleanup cleanup.Cleanup
+	defer closeLayersCleanup.Clean()
+	if len(o.Layers) > 0 {
+		layersMap = make(map[checkpoint.ResourceID][]pgalloc.LoadLayer)
+		closeLayersCleanup.Add(func() {
+			for _, ls := range layersMap {
+				for _, l := range ls {
+					if l.File != nil {
+						_ = l.File.Close()
+					}
+				}
+			}
+		})
+		for i, rl := range o.Layers {
+			layerFD, err := o.ReleaseFD(nextIdx + i)
+			if err != nil {
+				return err
+			}
+			layersMap[rl.ResourceID] = append(layersMap[rl.ResourceID], pgalloc.LoadLayer{
+				IDs:  rl.IDs,
+				File: os.NewFile(uintptr(layerFD.Release()), "memory-file-layer"),
+			})
+		}
+		nextIdx += len(o.Layers)
+	}
+
 	cm.restorer = &restorer{
 		cm:         cm,
 		background: o.Background,
@@ -431,17 +475,20 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	// Create the main MemoryFile.
 	var appMemFile *os.File
 	if o.HaveAppMemoryFile {
-		idx := len(o.Files) - 1
-		if o.HaveDeviceFile {
-			idx--
-		}
-		appMemFD, err := o.ReleaseFD(idx)
+		appMemFD, err := o.ReleaseFD(nextIdx)
 		if err != nil {
 			return err
 		}
+		nextIdx++
 		appMemFile = os.NewFile(uintptr(appMemFD.Release()), sentryapi.AppMemoryFileName)
+	} else if !o.ReuseUpperLayer {
+		appMemFile, err = newAnonymousMemFile()
+		if err != nil {
+			return err
+		}
+		hostmm.IMAWorkAroundForMemFile(appMemFile.Fd())
 	}
-	cm.restorer.mainMF, err = createMemoryFile(appMemFile, cm.l.root.conf.AppHugePages, cm.l.hostTHP, memoryAccountingMode(cm.l.root.conf.AppMemoryAccounting))
+	cm.restorer.mainMF, err = createMemoryFile(&cm.l.nextUpperLayers, appMemFile, cm.l.root.conf, cm.l.hostTHP, true /* forRestore */)
 	if err != nil {
 		return fmt.Errorf("creating memory file: %v", err)
 	}
@@ -451,9 +498,14 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		// This immediately starts loading the main MemoryFile asynchronously.
 		// For background restore, throttle page loading until the kernel is
 		// restored, so that restore does not wait behind page reads.
-		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background}) // transfers ownership
+		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoaderWithOpts(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), kernel.AsyncMFLoaderOpts{
+			PageLoadOpts: pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background},
+			ReuseUpper:   o.ReuseUpperLayer,
+			Layers:       layersMap,
+		}) // transfers ownership
 		pagesMetadata = nil
 		pagesFile = nil
+		closeLayersCleanup.Release()
 		timer.Reached("created async MF loader")
 	}
 
@@ -470,7 +522,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	cu.Clean()
 
 	if o.HaveDeviceFile {
-		cm.restorer.deviceFile, err = o.ReleaseFD(len(o.Files) - 1)
+		cm.restorer.deviceFile, err = o.ReleaseFD(nextIdx)
 		if err != nil {
 			return err
 		}
@@ -516,42 +568,47 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	return err
 }
 
-// getRestoreReaders returns readers for the checkpoint files
-// (appropriate for `cpus` CPUs).
-func getRestoreReaders(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+// getRestoreReaders returns readers for the checkpoint files (appropriate for
+// `cpus` CPUs) and the index of the next unconsumed file in o.Files.
+func getRestoreReaders(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, int, error) {
 	if o.UseCheckpointGofer {
-		return getRestoreReadersForCheckpointGofer(o)
+		sf, pm, pf, err := getRestoreReadersForCheckpointGofer(o)
+		return sf, pm, pf, 1, err
 	}
 	return getRestoreReadersForLocalCheckpointFiles(o, cpus)
 }
 
-func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, int, error) {
 	stateFile, err := o.ReleaseFD(0)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, 0, err
 	}
 	cu := cleanup.Make(func() { stateFile.Close() })
 	defer cu.Clean()
 	var stat unix.Stat_t
 	if err := unix.Fstat(stateFile.FD(), &stat); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, 0, err
 	}
 	if stat.Size == 0 {
-		return nil, nil, nil, fmt.Errorf("statefile cannot be empty")
+		return nil, nil, nil, 0, fmt.Errorf("statefile cannot be empty")
 	}
 
 	if !o.HavePagesFile {
 		cu.Release()
-		return stateFile, nil, nil, nil
+		return stateFile, nil, nil, 1, nil
 	}
 	pagesMetadataFile, err := o.ReleaseFD(1)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, 0, err
 	}
 	cu.Add(func() { pagesMetadataFile.Close() })
+	if o.ExcludePagesFile {
+		cu.Release()
+		return stateFile, stateio.NewBufioReadCloser(pagesMetadataFile), nil, 2, nil
+	}
 	pagesFile, err := o.ReleaseFD(2)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, 0, err
 	}
 	cu.Release()
 	// //pkg/state/wire reads one byte at a time; buffer reads from
@@ -561,6 +618,7 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 	return stateFile,
 		stateio.NewBufioReadCloser(pagesMetadataFile),
 		stateio.NewPagesFileFDReaderDefault(int32(pagesFile.Release()), cpus),
+		3,
 		nil
 }
 
@@ -614,6 +672,7 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 }
 
 func (cm *containerManager) onRestoreFailed(err error) {
+	cm.l.nextUpperLayers.closeRestoreSpares()
 	cm.l.lifecycleCPUs.releaseForRestore()
 	cm.l.mu.Lock()
 	cm.l.state = restoreFailed
@@ -624,6 +683,7 @@ func (cm *containerManager) onRestoreFailed(err error) {
 }
 
 func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
+	cm.l.nextUpperLayers.closeRestoreSpares()
 	cm.l.mu.Lock()
 	cm.l.state = restored
 	cm.l.savings = s

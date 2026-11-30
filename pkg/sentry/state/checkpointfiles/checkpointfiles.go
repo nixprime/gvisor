@@ -34,6 +34,10 @@ const (
 	// StateFileName is the file in an image-path directory which contains the
 	// sentry object graph.
 	StateFileName = "checkpoint.img"
+
+	// LayersFileName is the JSON file in an image-path directory recording
+	// MemoryFile layer IDs and backing host file paths for manual page storage.
+	LayersFileName = "layers.json"
 )
 
 // Files specific to filesystem checkpoints (see fscheckpoint package for

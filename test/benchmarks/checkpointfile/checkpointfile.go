@@ -463,11 +463,13 @@ func containerSpec(id string) (names, mounts []string, err error) {
 func restoreContext(b testing.TB, names, mounts []string) context.Context {
 	b.Helper()
 	newMF := func(id checkpoint.ResourceID) *pgalloc.MemoryFile {
-		fd, err := memutil.CreateMemFD("checkpointfile", 0)
-		if err != nil {
-			b.Fatalf("failed to create memory file: %v", err)
-		}
-		mf, err := pgalloc.NewMemoryFile(os.NewFile(uintptr(fd), "checkpointfile"), pgalloc.MemoryFileOpts{
+		mf, err := pgalloc.NewMemoryFile(func(_ checkpoint.ResourceID, _ int) (*os.File, error) {
+			fd, err := memutil.CreateMemFD("checkpointfile", 0)
+			if err != nil {
+				return nil, err
+			}
+			return os.NewFile(uintptr(fd), "checkpointfile"), nil
+		}, pgalloc.MemoryFileOpts{
 			MemoryAccounting: pgalloc.MemoryAccountingDisabled,
 			ResourceID:       id,
 		})

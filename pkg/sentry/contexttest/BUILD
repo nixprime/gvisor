@@ -15,6 +15,7 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/memutil",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/ktime",
         "//pkg/sentry/limits",

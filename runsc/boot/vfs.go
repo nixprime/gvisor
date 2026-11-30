@@ -781,7 +781,7 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 	if filestoreFD != nil {
 		// Create memory file for disk-backed overlays.
 		resourceID := checkpoint.ResourceID{ContainerName: c.containerName, Path: dst}
-		mf, _, err := createPrivateMemoryFile(filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, conf, c.l.fsRestore)
+		mf, _, err := createPrivateMemoryFile(&c.l.nextUpperLayers, filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, conf, c.l.fsRestore, false /* forRestore */)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create memory file for overlay: %v", err)
 		}
@@ -1101,7 +1101,7 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 	if err := c.checkDirectFSMountAllowed(conf, submount, submount.goferMountConf.ShouldUseOverlayfs()); err != nil {
 		return nil, err
 	}
-	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+	fsName, opts, err := getMountNameAndOptions(&c.l.nextUpperLayers, spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
 	if err != nil {
 		return nil, fmt.Errorf("mountOptions failed: %w", err)
 	}
@@ -1167,7 +1167,7 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 
 // getMountNameAndOptions retrieves the fsName, opts, and useOverlay values
 // used for mounts.
-func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, rdmaSysfs *rdma.Snapshot) (string, *vfs.MountOptions, error) {
+func getMountNameAndOptions(pool *nextUpperLayerPool, spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, rdmaSysfs *rdma.Snapshot) (string, *vfs.MountOptions, error) {
 	fsName := m.mount.Type
 	var (
 		mopts        = m.mount.Options
@@ -1212,7 +1212,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		}
 		if m.filestoreFD != nil {
 			resourceID := checkpoint.ResourceID{ContainerName: containerName, Path: m.mount.Destination}
-			mf, _, err := createPrivateMemoryFile(m.filestoreFD.ReleaseToFile("tmpfs-filestore"), resourceID, containerID, conf, fsr)
+			mf, _, err := createPrivateMemoryFile(pool, m.filestoreFD.ReleaseToFile("tmpfs-filestore"), resourceID, containerID, conf, fsr, false /* forRestore */)
 			if err != nil {
 				return "", nil, fmt.Errorf("failed to create memory file for tmpfs: %w", err)
 			}
@@ -1334,7 +1334,7 @@ func parseKeyValue(s string) (string, string, bool) {
 //   - A boolean indicating if the memory file was successfully loaded
 //     (restored) from the checkpoint.
 //   - An error if creation or restoration failed.
-func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, cid string, conf *config.Config, fsr *fsRestore) (*pgalloc.MemoryFile, bool, error) {
+func createPrivateMemoryFile(pool *nextUpperLayerPool, file *os.File, resourceID checkpoint.ResourceID, cid string, conf *config.Config, fsr *fsRestore, forRestore bool) (*pgalloc.MemoryFile, bool, error) {
 	cleanFile := cleanup.Make(func() { file.Close() })
 	defer cleanFile.Clean()
 
@@ -1343,6 +1343,7 @@ func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, ci
 		return nil, false, err
 	}
 	loaded := pagesMetadataReader != nil
+	restoreMode := loaded || forRestore
 	mfOpts := pgalloc.MemoryFileOpts{
 		// Private memory files are usually backed by files on disk.
 		DiskBackedFile: true,
@@ -1352,15 +1353,35 @@ func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, ci
 		// Pages of a disk backed file are host page cache for that file, which
 		// the host may drop at any time, not memory held by the sandbox.
 		MemoryAccounting: pgalloc.MemoryAccountingDisabled,
+		CopyUpAlignShift: memoryFileCopyUpAlignShift(conf),
 		// sentry's seccomp filters don't allow the mmap(2) syscalls that
 		// hostmm.IMAWorkAroundForMemFile() uses. Users of private memory files
 		// are expected to have performed the work around outside the sandbox.
 		DisableIMAWorkAround: true,
 		// Private memory files need to be restored correctly using this ID.
 		ResourceID: resourceID,
+		Restore:    restoreMode,
 	}
-	mf, err := pgalloc.NewMemoryFile(file, mfOpts)
+	initialFile := file
+	if restoreMode && initialFile != nil {
+		pool.trackRestoreSpare(initialFile)
+	}
+	mf, err := pgalloc.NewMemoryFile(func(id checkpoint.ResourceID, _ int) (*os.File, error) {
+		if f := pool.take(id); f != nil {
+			return f, nil
+		}
+		if initialFile != nil {
+			f := initialFile
+			initialFile = nil
+			pool.untrackRestoreSpare(f)
+			return f, nil
+		}
+		return nil, fmt.Errorf("no upper layer backing file provided for private MemoryFile %q", id)
+	}, mfOpts)
 	if err != nil {
+		if initialFile != nil {
+			pool.untrackRestoreSpare(initialFile)
+		}
 		if loadOpts != nil && loadOpts.DoneCallback != nil {
 			loadOpts.DoneCallback(err)
 		}
@@ -1774,7 +1795,7 @@ func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Sp
 	// Mount the master using the options from the hint (mount annotations).
 	origOpts := mntInfo.mount.Options
 	mntInfo.mount.Options = mntInfo.hint.Mount.Options
-	fsName, opts, err := getMountNameAndOptions(spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+	fsName, opts, err := getMountNameAndOptions(&c.l.nextUpperLayers, spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
 	mntInfo.mount.Options = origOpts
 	if err != nil {
 		return nil, err
@@ -1927,7 +1948,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 	restoreMnts.fdmap[rootKey] = c.goferFDs.remove()
 
 	if rootfsConf := c.goferMountConfs[0]; rootfsConf.IsFilestorePresent() {
-		mf, loaded, err := createPrivateMemoryFile(c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore"), rootKey, c.containerID, c.conf, c.l.fsRestore)
+		mf, loaded, err := createPrivateMemoryFile(&c.l.nextUpperLayers, c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore"), rootKey, c.containerID, c.conf, c.l.fsRestore, true /* forRestore */)
 		if err != nil {
 			return fmt.Errorf("failed to create private memory file for mount rootfs: %w", err)
 		}
@@ -1965,7 +1986,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 			restoreMnts.fdmap[key] = submount.goferFD.Release()
 		}
 		if submount.filestoreFD != nil {
-			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.conf, c.l.fsRestore)
+			mf, loaded, err := createPrivateMemoryFile(&c.l.nextUpperLayers, submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.conf, c.l.fsRestore, true /* forRestore */)
 			if err != nil {
 				return fmt.Errorf("failed to create private memory file for mount %q: %w", submount.mount.Destination, err)
 			}

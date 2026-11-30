@@ -38,17 +38,21 @@ func (fs *filesystem) saveMf() checkpoint.ResourceID {
 func (fs *filesystem) loadMf(ctx goContext.Context, resourceID checkpoint.ResourceID) {
 	if !resourceID.Ok() {
 		fs.mf = pgalloc.MemoryFileFromContext(ctx)
-		return
+	} else {
+		mfmap := pgalloc.MemoryFileMapFromContext(ctx)
+		if mfmap == nil {
+			panic("CtxMemoryFileMap was not provided")
+		}
+		mf, ok := mfmap[resourceID]
+		if !ok {
+			panic(fmt.Sprintf("Memory file for %q not found in CtxMemoryFileMap", resourceID))
+		}
+		fs.mf = mf
 	}
-	mfmap := pgalloc.MemoryFileMapFromContext(ctx)
-	if mfmap == nil {
-		panic("CtxMemoryFileMap was not provided")
+	for _, rf := range fs.pendingRestoreRegularFiles {
+		rf.data.Restore(fs.mf)
 	}
-	mf, ok := mfmap[resourceID]
-	if !ok {
-		panic(fmt.Sprintf("Memory file for %q not found in CtxMemoryFileMap", resourceID))
-	}
-	fs.mf = mf
+	fs.pendingRestoreRegularFiles = nil
 }
 
 // saveParent is called by stateify.
@@ -84,6 +88,11 @@ func (i *inode) loadDefaultACL(_ goContext.Context, defaultACL *vfs.PosixACL) {
 // afterLoad is invoked by stateify.
 func (rf *regularFile) afterLoad(goContext.Context) {
 	rf.data.Init(&rf.dataMu)
+	if rf.inode.fs.mf != nil {
+		rf.data.Restore(rf.inode.fs.mf)
+	} else {
+		rf.inode.fs.pendingRestoreRegularFiles = append(rf.inode.fs.pendingRestoreRegularFiles, rf)
+	}
 }
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.

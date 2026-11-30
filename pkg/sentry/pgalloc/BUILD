@@ -36,6 +36,13 @@ declare_mutex(
 )
 
 declare_mutex(
+    name = "copy_up_mutex",
+    out = "copy_up_mutex.go",
+    package = "pgalloc",
+    prefix = "copyUp",
+)
+
+declare_mutex(
     name = "memory_file_mutex",
     out = "memory_file_mutex.go",
     package = "pgalloc",
@@ -93,6 +100,26 @@ go_template_instance(
         "Range": "EvictableRange",
         "Value": "evictableRangeSetValue",
         "Functions": "evictableRangeSetFunctions",
+    },
+)
+
+go_template_instance(
+    name = "file_mapping_set",
+    out = "file_mapping_set.go",
+    consts = {
+        "minDegree": "10",
+    },
+    imports = {
+        "memmap": "gvisor.dev/gvisor/pkg/sentry/memmap",
+    },
+    package = "pgalloc",
+    prefix = "fileMapping",
+    template = "//pkg/segment:generic_set",
+    types = {
+        "Key": "uint64",
+        "Range": "memmap.FileRange",
+        "Value": "[]fileMapping",
+        "Functions": "fileMappingSetFunctions",
     },
 )
 
@@ -169,9 +196,11 @@ go_library(
         "apfs_mutex.go",
         "apl_unloaded_set.go",
         "context.go",
+        "copy_up_mutex.go",
         "debug.go",
         "evictable_range.go",
         "evictable_range_set.go",
+        "file_mapping_set.go",
         "memacct_set.go",
         "memory_file_mutex.go",
         "pgalloc.go",
@@ -195,6 +224,7 @@ go_library(
         "//pkg/goid",
         "//pkg/hostarch",
         "//pkg/log",
+        "//pkg/rand",
         "//pkg/ringdeque",
         "//pkg/safemem",
         "//pkg/sentry/arch",
@@ -228,12 +258,15 @@ go_test(
     ],
     embed = [":pgalloc"],
     deps = [
+        ":pgalloc_metadata_go_proto",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/memutil",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/memmap",
         "//pkg/sentry/state/stateio",
         "//pkg/sentry/usage",
+        "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

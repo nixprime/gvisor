@@ -49,6 +49,7 @@ import (
 	metricpb "gvisor.dev/gvisor/pkg/metric/metric_go_proto"
 	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/prometheus"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
@@ -238,6 +239,14 @@ type Sandbox struct {
 	// NoRootContainer records how the sandbox was booted. See
 	// Args.NoRootContainer.
 	NoRootContainer bool `json:"noRootContainer"`
+
+	// MemoryFileLayers holds lower-layer backing file entries accumulated across
+	// manual-page-storage checkpoints or restores.
+	MemoryFileLayers []MemoryFileLayer `json:"memoryFileLayers,omitempty"`
+
+	// UpperLayerPaths holds the current mutable upper-layer host file paths for
+	// checkpointable MemoryFiles backed by named host files.
+	UpperLayerPaths []UpperLayerPath `json:"upperLayerPaths,omitempty"`
 
 	// rootDir is the same as config.Config.RootDir. It represents the runtime
 	// root directory being used by the current runsc invocation. It's not saved
@@ -635,8 +644,100 @@ func (d DirectIO) String() string {
 	panic(fmt.Sprintf("invalid direct I/O mode %d", d))
 }
 
+// MemoryFileLayer describes a sparse host file backing one or more consecutive
+// layers of a MemoryFile identified by ResourceID.
+type MemoryFileLayer struct {
+	ResourceID checkpoint.ResourceID `json:"resource_id"`
+	IDs        []string              `json:"ids"`
+	Path       string                `json:"path"`
+}
+
+// UpperLayerPath records the current mutable upper-layer host file path for a
+// MemoryFile identified by ResourceID.
+type UpperLayerPath struct {
+	ResourceID checkpoint.ResourceID `json:"resource_id"`
+	Path       string                `json:"path"`
+}
+
+// SetUpperLayerPath sets the current upper-layer host file path for id.
+func (s *Sandbox) SetUpperLayerPath(id checkpoint.ResourceID, p string) {
+	for i := range s.UpperLayerPaths {
+		if s.UpperLayerPaths[i].ResourceID == id {
+			s.UpperLayerPaths[i].Path = p
+			return
+		}
+	}
+	s.UpperLayerPaths = append(s.UpperLayerPaths, UpperLayerPath{ResourceID: id, Path: p})
+}
+
+// UpperLayerPathFor returns the current upper-layer host file path for id, if
+// known.
+func (s *Sandbox) UpperLayerPathFor(id checkpoint.ResourceID) (string, bool) {
+	for _, up := range s.UpperLayerPaths {
+		if up.ResourceID == id {
+			return up.Path, true
+		}
+	}
+	return "", false
+}
+
+// ReadLayersFile reads a JSON list of MemoryFileLayer entries from path.
+func ReadLayersFile(p string) ([]MemoryFileLayer, error) {
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	var layers []MemoryFileLayer
+	if err := json.Unmarshal(data, &layers); err != nil {
+		return nil, fmt.Errorf("unmarshaling %q: %w", p, err)
+	}
+	return layers, nil
+}
+
+// WriteLayersFile writes a JSON list of MemoryFileLayer entries to path.
+func WriteLayersFile(p string, layers []MemoryFileLayer) error {
+	data, err := json.MarshalIndent(layers, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(p, data, 0644)
+}
+
+// RestoreOpts contains options for restoring a sandbox.
+type RestoreOpts struct {
+	ImagePath   string
+	DirectIO    DirectIO
+	Background  bool
+	NetworkArgs *sentryapi.CreateLinksAndRoutesArgs
+
+	// ReuseUpperLayer indicates that when restoring a manual-page-storage
+	// checkpoint, the topmost layer of each MemoryFile should be opened
+	// read-write and reused as the upper layer rather than pushing a new empty
+	// upper layer.
+	ReuseUpperLayer bool
+
+	// Layers optionally specifies the layer backing files to restore. If nil,
+	// layers are read from layers.json in ImagePath if present.
+	Layers []MemoryFileLayer
+}
+
 // Restore sends the restore call for a container in the sandbox.
 func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
+	return s.RestoreWithOpts(conf, spec, cid, RestoreOpts{
+		ImagePath:   imagePath,
+		DirectIO:    directIO,
+		Background:  background,
+		NetworkArgs: networkArgs,
+	})
+}
+
+// RestoreWithOpts sends the restore call for a container in the sandbox using
+// the given RestoreOpts.
+func (s *Sandbox) RestoreWithOpts(conf *config.Config, spec *specs.Spec, cid string, rOpts RestoreOpts) error {
+	imagePath := rOpts.ImagePath
+	directIO := rOpts.DirectIO
+	background := rOpts.Background
+	networkArgs := rOpts.NetworkArgs
 	waitRegisteredMetrics := s.fetchRegisteredMetrics()
 	if err := hostsettings.Handle(conf); err != nil {
 		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
@@ -671,11 +772,77 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 		return err
 	}
 
-	if conf.AppMemoryFileDir != "" {
-		appMemFile, err := openAppMemoryFile(conf.AppMemoryFileDir)
+	layers := rOpts.Layers
+	if layers == nil && !opt.UseCheckpointGofer {
+		loadedLayers, err := ReadLayersFile(filepath.Join(imagePath, checkpointfiles.LayersFileName))
+		if err == nil {
+			layers = loadedLayers
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("reading %s: %w", checkpointfiles.LayersFileName, err)
+		}
+	}
+	if opt.ExcludePagesFile && len(layers) == 0 {
+		return fmt.Errorf("manual page storage checkpoint in %q requires %s or explicit RestoreOpts.Layers", imagePath, checkpointfiles.LayersFileName)
+	}
+	if rOpts.ReuseUpperLayer && !opt.ExcludePagesFile {
+		return fmt.Errorf("ReuseUpperLayer requires a manual page storage checkpoint")
+	}
+
+	var (
+		prevPathsToRemove []string
+		createdAppMemPath string
+		restoreSucceeded  bool
+	)
+	defer func() {
+		if !restoreSucceeded && createdAppMemPath != "" {
+			_ = os.Remove(createdAppMemPath)
+		}
+	}()
+
+	s.MemoryFileLayers = nil
+	if len(layers) > 0 {
+		lastIdxForRes := make(map[checkpoint.ResourceID]int)
+		for i, l := range layers {
+			lastIdxForRes[l.ResourceID] = i
+		}
+		for i, l := range layers {
+			isReusedUpper := rOpts.ReuseUpperLayer && i == lastIdxForRes[l.ResourceID]
+			var (
+				lf  *os.File
+				err error
+			)
+			if isReusedUpper {
+				lf, err = openLayerFileReadWrite(l.Path)
+				if err != nil {
+					return fmt.Errorf("opening reused upper layer file %q: %w", l.Path, err)
+				}
+				if prevPath, ok := s.UpperLayerPathFor(l.ResourceID); ok && prevPath != "" && prevPath != l.Path {
+					prevPathsToRemove = append(prevPathsToRemove, prevPath)
+				}
+				s.SetUpperLayerPath(l.ResourceID, l.Path)
+			} else {
+				lf, err = openLayerFileReadOnly(l.Path)
+				if err != nil {
+					return fmt.Errorf("opening lower layer file %q: %w", l.Path, err)
+				}
+				s.MemoryFileLayers = append(s.MemoryFileLayers, l)
+			}
+			opt.Layers = append(opt.Layers, sentryapi.RestoreLayer{
+				ResourceID: l.ResourceID,
+				IDs:        l.IDs,
+			})
+			opt.FilePayload.Files = append(opt.FilePayload.Files, lf)
+		}
+		opt.ReuseUpperLayer = rOpts.ReuseUpperLayer
+	}
+
+	if conf.AppMemoryFileDir != "" && !rOpts.ReuseUpperLayer {
+		appMemFile, err := openNewAppMemoryFile(conf.AppMemoryFileDir)
 		if err != nil {
 			return fmt.Errorf("opening application memory file: %w", err)
 		}
+		createdAppMemPath = appMemFile.Name()
+		s.SetUpperLayerPath(checkpoint.ResourceID{}, appMemFile.Name())
 		opt.HaveAppMemoryFile = true
 		opt.FilePayload.Files = append(opt.FilePayload.Files, appMemFile)
 	}
@@ -736,6 +903,10 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	}
 	s.RegisteredMetrics = registeredMetrics
 	s.Restored = true
+	restoreSucceeded = true
+	for _, prevPath := range prevPathsToRemove {
+		_ = os.Remove(prevPath)
+	}
 	if !reply.KernelStarted {
 		return nil
 	}
@@ -833,16 +1004,19 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 	}
 	opt.FilePayload.Files = append(opt.FilePayload.Files, sf)
 
-	// If either the pages metadata file or pages file exist, both must exist,
-	// and we must pass them in.
+	// If pages_meta.img exists, pass it in; if pages.img is absent, the
+	// checkpoint uses manual page storage.
 	if pmf, err := openCheckpointFile(dirFD, imagePath, checkpointfiles.PagesMetadataFileName, unix.O_RDONLY); err == nil {
 		opt.FilePayload.Files = append(opt.FilePayload.Files, pmf)
+		opt.HavePagesFile = true
 		pf, err := openPagesFile(dirFD, imagePath, directIO)
-		if err != nil {
+		if err == nil {
+			opt.FilePayload.Files = append(opt.FilePayload.Files, pf)
+		} else if errors.Is(err, unix.ENOENT) {
+			opt.ExcludePagesFile = true
+		} else {
 			return fmt.Errorf("opening pages file %q failed: %w", path.Join(imagePath, checkpointfiles.PagesFileName), err)
 		}
-		opt.FilePayload.Files = append(opt.FilePayload.Files, pf)
-		opt.HavePagesFile = true
 	} else if !errors.Is(err, unix.ENOENT) {
 		return fmt.Errorf("opening pages metadata file %q failed: %w", path.Join(imagePath, checkpointfiles.PagesMetadataFileName), err)
 	} else {
@@ -1326,6 +1500,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		if err != nil {
 			return fmt.Errorf("opening application memory file: %w", err)
 		}
+		s.SetUpperLayerPath(checkpoint.ResourceID{}, appMemFile.Name())
 		donations.DonateAndClose("app-memory-fd", appMemFile)
 	}
 	var pinRing *os.File
@@ -2248,6 +2423,7 @@ type CheckpointOpts struct {
 	Resume                    bool
 	Direct                    bool
 	ExcludeCommittedZeroPages bool
+	ExcludePagesFile          bool
 	CudaCheckpointPath        string
 	CudaCheckpointSequential  bool
 
@@ -2290,6 +2466,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	opt := controlapi.SaveOpts{
 		Metadata:                       opts.Compression.ToMetadata(),
 		AppMFExcludeCommittedZeroPages: opts.ExcludeCommittedZeroPages,
+		ExcludePagesFile:               opts.ExcludePagesFile,
 		Resume:                         opts.Resume,
 		CudaCheckpointPath:             opts.CudaCheckpointPath,
 		CudaCheckpointSequential:       opts.CudaCheckpointSequential,
@@ -2309,15 +2486,44 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 			opt.GraphEngine = &useGraph
 		}
 	}
+	if opts.ExcludePagesFile {
+		if _, ok := s.UpperLayerPathFor(checkpoint.ResourceID{}); !ok {
+			return fmt.Errorf("manual page storage requires --app-memory-file-dir or a reused upper layer")
+		}
+	}
 	defer opt.FilePayload.Close()
 	if err := s.setCheckpointOptsFiles(conf, imagePath, opts, bundles, &opt); err != nil {
 		return err
 	}
 
+	var nextUpperPaths map[checkpoint.ResourceID]string
+	var newUpperCleanup cleanup.Cleanup
+	defer newUpperCleanup.Clean()
+	if opts.ExcludePagesFile && opts.Resume {
+		nextUpperPaths = make(map[checkpoint.ResourceID]string, len(s.UpperLayerPaths))
+		var createdPaths []string
+		newUpperCleanup.Add(func() {
+			for _, p := range createdPaths {
+				_ = os.Remove(p)
+			}
+		})
+		for _, up := range s.UpperLayerPaths {
+			nf, err := createNextUpperLayerFile(up.Path)
+			if err != nil {
+				return fmt.Errorf("creating new upper layer file for %q: %w", up.Path, err)
+			}
+			createdPaths = append(createdPaths, nf.Name())
+			nextUpperPaths[up.ResourceID] = nf.Name()
+			opt.NewUpperLayerResourceIDs = append(opt.NewUpperLayerResourceIDs, up.ResourceID)
+			opt.FilePayload.Files = append(opt.FilePayload.Files, nf)
+		}
+	}
+
 	if err := s.switchCPULimit(cpuPhaseApp, cpuPhaseLifecycle); err != nil {
 		log.Warningf("PERF: [Lifecycle CPU] Checkpoint will run under the application CPU limit: %v. This slows down gVisor checkpointing speed.", err)
 	}
-	if err := s.call(sentryapi.ContMgrCheckpoint, &opt, nil); err != nil {
+	var reply controlapi.SaveReply
+	if err := s.call(sentryapi.ContMgrCheckpoint, &opt, &reply); err != nil {
 		// The application may still be running.
 		if err := s.applyAppCPULimit(cpuPhaseLifecycle); err != nil {
 			log.Warningf("[Lifecycle CPU] Cannot restore the application CPU limit after failed checkpoint: %v", err)
@@ -2329,6 +2535,24 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		return fmt.Errorf("checkpointing container %q: %w", cid, err)
 	}
+	newUpperCleanup.Release()
+
+	if opts.ExcludePagesFile {
+		snapshotLayers, err := s.buildSnapshotLayers(reply.SavedLayers)
+		if err != nil {
+			return err
+		}
+		if err := WriteLayersFile(filepath.Join(imagePath, checkpointfiles.LayersFileName), snapshotLayers); err != nil {
+			return fmt.Errorf("writing %s: %w", checkpointfiles.LayersFileName, err)
+		}
+		if opts.Resume {
+			s.MemoryFileLayers = snapshotLayers
+			for id, np := range nextUpperPaths {
+				s.SetUpperLayerPath(id, np)
+			}
+		}
+	}
+
 	s.Checkpointed = true
 	if opts.Resume {
 		return s.applyAppCPULimit(cpuPhaseLifecycle)
@@ -2342,7 +2566,46 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	return nil
 }
 
+func (s *Sandbox) buildSnapshotLayers(saved []controlapi.SavedMemoryFileLayers) ([]MemoryFileLayer, error) {
+	sorted := slices.Clone(saved)
+	slices.SortFunc(sorted, func(a, b controlapi.SavedMemoryFileLayers) int {
+		if c := strings.Compare(a.ResourceID.ContainerName, b.ResourceID.ContainerName); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ResourceID.Path, b.ResourceID.Path)
+	})
+	var out []MemoryFileLayer
+	for _, sl := range sorted {
+		if len(sl.LayerIDs) == 0 {
+			return nil, fmt.Errorf("MemoryFile %q returned empty layer IDs", sl.ResourceID)
+		}
+		curPath, ok := s.UpperLayerPathFor(sl.ResourceID)
+		if !ok {
+			return nil, fmt.Errorf("MemoryFile %q has no host upper layer file path (configure --app-memory-file-dir and keep-filestore)", sl.ResourceID)
+		}
+		var priorIDs []string
+		for _, ml := range s.MemoryFileLayers {
+			if ml.ResourceID == sl.ResourceID {
+				out = append(out, ml)
+				priorIDs = append(priorIDs, ml.IDs...)
+			}
+		}
+		if !slices.Equal(priorIDs, sl.LayerIDs[:len(sl.LayerIDs)-1]) {
+			return nil, fmt.Errorf("MemoryFile %q lower layer IDs %v do not match saved lower layer IDs %v", sl.ResourceID, priorIDs, sl.LayerIDs[:len(sl.LayerIDs)-1])
+		}
+		out = append(out, MemoryFileLayer{
+			ResourceID: sl.ResourceID,
+			IDs:        []string{sl.LayerIDs[len(sl.LayerIDs)-1]},
+			Path:       curPath,
+		})
+	}
+	return out, nil
+}
+
 func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *controlapi.SaveOpts) error {
+	if opts.ExcludePagesFile && hasGCSOpts(imagePath) {
+		return fmt.Errorf("manual page storage is not supported with GCS checkpoint gofer")
+	}
 	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-writes")
 	if err != nil {
 		return err
@@ -2358,7 +2621,7 @@ func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, 
 }
 
 func setCheckpointOptsFilesForLocalCheckpoint(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *controlapi.SaveOpts) error {
-	files, err := createSaveFiles(imagePath, opts.Direct, opts.Compression)
+	files, err := createSaveFilesWithOpts(imagePath, opts.Direct, opts.Compression, opts.ExcludePagesFile)
 	if err != nil {
 		return err
 	}
@@ -2389,6 +2652,10 @@ func setCheckpointOptsFilesForLocalCheckpoint(conf *config.Config, imagePath str
 // the following order: sentry state, page metadata, page file. This is the same order expected by
 // RPCs and argument passing to the sandbox.
 func createSaveFiles(path string, direct bool, compression statefile.CompressionLevel) ([]*os.File, error) {
+	return createSaveFilesWithOpts(path, direct, compression, false /* excludePagesFile */)
+}
+
+func createSaveFilesWithOpts(path string, direct bool, compression statefile.CompressionLevel, excludePagesFile bool) ([]*os.File, error) {
 	var files []*os.File
 	clean := cleanup.Make(func() {
 		for _, f := range files {
@@ -2405,10 +2672,9 @@ func createSaveFiles(path string, direct bool, compression statefile.Compression
 	}
 	files = append(files, f)
 
-	// When there is no compression, MemoryFile contents are page-aligned.
-	// It is beneficial to store them separately so certain optimizations can be
-	// applied during restore. See Restore().
-	if compression == statefile.CompressionLevelNone {
+	// When there is no compression (or manual page storage is requested),
+	// MemoryFile metadata is stored in pages_meta.img.
+	if excludePagesFile || compression == statefile.CompressionLevelNone {
 		pagesMetadataFilePath := filepath.Join(path, checkpointfiles.PagesMetadataFileName)
 		f, err = os.OpenFile(pagesMetadataFilePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0644)
 		if err != nil {
@@ -2416,17 +2682,19 @@ func createSaveFiles(path string, direct bool, compression statefile.Compression
 		}
 		files = append(files, f)
 
-		pagesFilePath := filepath.Join(path, checkpointfiles.PagesFileName)
-		pagesWriteFlags := os.O_CREATE | os.O_EXCL | os.O_RDWR
-		if direct {
-			// The writes will be page-aligned, so it can be opened with O_DIRECT.
-			pagesWriteFlags |= syscall.O_DIRECT
+		if !excludePagesFile {
+			pagesFilePath := filepath.Join(path, checkpointfiles.PagesFileName)
+			pagesWriteFlags := os.O_CREATE | os.O_EXCL | os.O_RDWR
+			if direct {
+				// The writes will be page-aligned, so it can be opened with O_DIRECT.
+				pagesWriteFlags |= syscall.O_DIRECT
+			}
+			f, err = os.OpenFile(pagesFilePath, pagesWriteFlags, 0644)
+			if err != nil {
+				return nil, fmt.Errorf("creating checkpoint pages file %q: %w", pagesFilePath, err)
+			}
+			files = append(files, f)
 		}
-		f, err := os.OpenFile(pagesFilePath, pagesWriteFlags, 0644)
-		if err != nil {
-			return nil, fmt.Errorf("creating checkpoint pages file %q: %w", pagesFilePath, err)
-		}
-		files = append(files, f)
 	}
 
 	clean.Release()
@@ -3691,4 +3959,114 @@ func openAppMemoryFileInDir(dir string) (*os.File, bool, error) {
 	}
 	hostmm.IMAWorkAroundForMemFile(uintptr(fd))
 	return os.NewFile(uintptr(fd), filepath.Join(dir, sentryapi.AppMemoryFileName)), isTmpfs, nil
+}
+
+func openNewAppMemoryFile(dir string) (*os.File, error) {
+	f, isTmpfs, err := createUniqueMemoryFileInDir(dir, sentryapi.AppMemoryFileName, true /* tryBaseFirst */)
+	if err != nil {
+		return nil, err
+	}
+	if !isTmpfs {
+		log.Warningf("--app-memory-file-dir %q is not on tmpfs; performance and memory usage may suffer", dir)
+	}
+	return f, nil
+}
+
+func createNextUpperLayerFile(curPath string) (*os.File, error) {
+	dir := filepath.Dir(curPath)
+	base := filepath.Base(curPath)
+	// Strip any existing numeric suffix if base came from a prior ".N" layer so
+	// names stay main.mem.1, main.mem.2, ... rather than main.mem.1.1.
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+		if _, err := strconv.Atoi(base[dot+1:]); err == nil {
+			base = base[:dot]
+		}
+	}
+	f, _, err := createUniqueMemoryFileInDir(dir, base, false /* tryBaseFirst */)
+	return f, err
+}
+
+func createUniqueMemoryFileInDir(dir, baseName string, tryBaseFirst bool) (*os.File, bool, error) {
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, false, fmt.Errorf("opening directory %q: %w", dir, err)
+	}
+	defer unix.Close(dirFD)
+
+	var statfs unix.Statfs_t
+	isTmpfs := true
+	if err := unix.Fstatfs(dirFD, &statfs); err != nil {
+		log.Warningf("fstatfs(%q) failed: %v", dir, err)
+	} else {
+		isTmpfs = statfs.Type == unix.TMPFS_MAGIC
+	}
+
+	how := unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_EXCL | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Mode:    0600,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
+	}
+	startIdx := 1
+	if tryBaseFirst {
+		startIdx = 0
+	}
+	for idx := startIdx; ; idx++ {
+		name := baseName
+		if idx > 0 {
+			name = fmt.Sprintf("%s.%d", baseName, idx)
+		}
+		fd, err := unix.Openat2(dirFD, name, &how)
+		if errors.Is(err, unix.EEXIST) {
+			continue
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("creating %s in %q: %w", name, dir, err)
+		}
+		hostmm.IMAWorkAroundForMemFile(uintptr(fd))
+		return os.NewFile(uintptr(fd), filepath.Join(dir, name)), isTmpfs, nil
+	}
+}
+
+func openLayerFileReadOnly(p string) (*os.File, error) {
+	dir := filepath.Dir(p)
+	name := filepath.Base(p)
+	dirFD, err := openRestoreDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dirFD)
+	return openCheckpointFile(dirFD, dir, name, unix.O_RDONLY)
+}
+
+func openLayerFileReadWrite(p string) (*os.File, error) {
+	dir := filepath.Dir(p)
+	name := filepath.Base(p)
+	dirFD, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dirFD)
+	fd, err := unix.Openat2(dirFD, name, &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NOCTTY,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+		unix.Close(fd)
+		return nil, fmt.Errorf("%q is not a regular file (mode: %o)", p, st.Mode)
+	}
+	if st.Size == 0 {
+		// Only apply the IMA workaround while the file is still empty; calling
+		// mmap(PROT_EXEC) on an already-sized sparse MemoryFile triggers IMA to
+		// read and allocate all sparse holes across the entire file.
+		hostmm.IMAWorkAroundForMemFile(uintptr(fd))
+	}
+	return os.NewFile(uintptr(fd), p), nil
 }

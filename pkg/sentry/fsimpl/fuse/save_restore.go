@@ -20,6 +20,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -27,8 +28,9 @@ func (fRes *futureResponse) afterLoad(goContext.Context) {
 	fRes.ch = make(chan struct{})
 }
 
-func (fd *regularFileFD) afterLoad(goContext.Context) {
+func (fd *regularFileFD) afterLoad(ctx goContext.Context) {
 	fd.data.Init(&fd.dataMu)
+	fd.data.Restore(pgalloc.MemoryFileFromContext(ctx))
 }
 
 func (conn *connection) afterLoad(goContext.Context) {

@@ -24,6 +24,7 @@ go_library(
         "//pkg/abi/nvgpu",
         "//pkg/cleanup",
         "//pkg/log",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/hostmm",
         "//pkg/sentry/platform/platformdesc",

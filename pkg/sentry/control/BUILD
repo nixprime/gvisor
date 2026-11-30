@@ -53,6 +53,7 @@ go_library(
         "//pkg/fspath",
         "//pkg/log",
         "//pkg/metric",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/devices/memdev",
         "//pkg/sentry/devices/nvproxy",

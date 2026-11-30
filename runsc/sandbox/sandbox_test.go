@@ -784,3 +784,32 @@ func TestOpenAppMemoryFile(t *testing.T) {
 		t.Errorf("openAppMemoryFileInDir(%q) succeeded on symlink, want error", dir2)
 	}
 }
+
+func TestOpenLayerFileReadWrite(t *testing.T) {
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "layer.mem")
+	if err := os.WriteFile(regPath, []byte("hello"), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	f, err := openLayerFileReadWrite(regPath)
+	if err != nil {
+		t.Fatalf("openLayerFileReadWrite(%q): %v", regPath, err)
+	}
+	f.Close()
+
+	// Reject symlinks.
+	symPath := filepath.Join(dir, "layer.sym")
+	if err := os.Symlink(regPath, symPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if sf, err := openLayerFileReadWrite(symPath); err == nil {
+		sf.Close()
+		t.Errorf("openLayerFileReadWrite(%q) succeeded on symlink, want error", symPath)
+	}
+
+	// Reject directories.
+	if df, err := openLayerFileReadWrite(dir); err == nil {
+		df.Close()
+		t.Errorf("openLayerFileReadWrite(%q) succeeded on directory, want error", dir)
+	}
+}

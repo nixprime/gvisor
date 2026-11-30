@@ -16,6 +16,7 @@
 package contexttest
 
 import (
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
@@ -39,16 +41,16 @@ import (
 // this test context does not provide. For such tests, see kernel/contexttest.
 func Context(tb testing.TB) context.Context {
 	const memfileName = "contexttest-memory"
-	memfd, err := memutil.CreateMemFD(memfileName, 0)
-	if err != nil {
-		tb.Fatalf("error creating application memory file: %v", err)
-	}
-	memfile := os.NewFile(uintptr(memfd), memfileName)
-	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
+	mf, err := pgalloc.NewMemoryFile(func(_ checkpoint.ResourceID, _ int) (*os.File, error) {
+		memfd, err := memutil.CreateMemFD(memfileName, 0)
+		if err != nil {
+			return nil, fmt.Errorf("error creating application memory file: %w", err)
+		}
+		return os.NewFile(uintptr(memfd), memfileName), nil
+	}, pgalloc.MemoryFileOpts{
 		MemoryAccounting: pgalloc.MemoryAccountingDisabled,
 	})
 	if err != nil {
-		memfile.Close()
 		tb.Fatalf("error creating pgalloc.MemoryFile: %v", err)
 	}
 	p, err := ptrace.New()

@@ -971,6 +971,12 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 		return err
 	}
 
+	if len(saveOpts.NewUpperLayerFiles) > 0 {
+		l.nextUpperLayers.set(saveOpts.NewUpperLayerFiles)
+		saveOpts.NewUpperLayerFiles = nil
+		defer l.nextUpperLayers.clear()
+	}
+
 	defer l.stopIfKilled()
 	return control.Save(l.k, l.watchdog, saveOpts, execOpts)
 }
