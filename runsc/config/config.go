@@ -1516,6 +1516,9 @@ type Overlay2 struct {
 	// Empty means use default.
 	// Size is applied to each overlay independently and not shared by overlays.
 	size string
+	// keepFilestore prevents runsc from deleting self and dir= medium filestore
+	// files.
+	keepFilestore bool
 }
 
 func defaultOverlay2() *Overlay2 {
@@ -1524,11 +1527,13 @@ func defaultOverlay2() *Overlay2 {
 }
 
 func setOverlay2Err(v string) error {
-	return fmt.Errorf("expected format is --overlay2={mount}:{medium}[,size={size}], got %q", v)
+	return fmt.Errorf("expected format is --overlay2={mount}:{medium}[,size={size}][,keep-filestore], got %q", v)
 }
 
-// `--overlay2=...` param `size=`.
-const overlay2SizeEq = "size="
+const (
+	overlay2SizeEq        = "size="
+	overlay2KeepFilestore = "keep-filestore"
+)
 
 // Set implements flag.Value. Set(String()) should be idempotent.
 // On error, the receiver is unchanged.
@@ -1563,15 +1568,25 @@ func (o *Overlay2) Set(v string) error {
 		return err
 	}
 
-	if len(parts) == 2 {
-		sizeArg := parts[1]
-		size, cut := strings.CutPrefix(sizeArg, overlay2SizeEq)
-		if !cut {
+	var hasSize bool
+	for _, opt := range parts[1:] {
+		if size, cut := strings.CutPrefix(opt, overlay2SizeEq); cut {
+			if hasSize {
+				return setOverlay2Err(v)
+			}
+			hasSize = true
+			next.size = size
+		} else if opt == overlay2KeepFilestore {
+			if next.keepFilestore {
+				return setOverlay2Err(v)
+			}
+			if next.medium != SelfOverlay && !next.medium.IsBackedByAnon() {
+				return fmt.Errorf("keep-filestore option is only valid with self or dir= overlay medium, got %q", next.medium)
+			}
+			next.keepFilestore = true
+		} else {
 			return setOverlay2Err(v)
 		}
-		next.size = size
-	} else if len(parts) > 2 {
-		return setOverlay2Err(v)
 	}
 
 	*o = next
@@ -1598,12 +1613,24 @@ func (o Overlay2) String() string {
 		panic("invalid state of subMounts = true and rootMount = false")
 	}
 
-	var sizeSuffix string
+	var suffix strings.Builder
 	if o.size != "" {
-		sizeSuffix = fmt.Sprintf(",%s%s", overlay2SizeEq, o.size)
+		suffix.WriteByte(',')
+		suffix.WriteString(overlay2SizeEq)
+		suffix.WriteString(o.size)
+	}
+	if o.keepFilestore {
+		suffix.WriteByte(',')
+		suffix.WriteString(overlay2KeepFilestore)
 	}
 
-	return res + ":" + o.medium.String() + sizeSuffix
+	return res + ":" + o.medium.String() + suffix.String()
+}
+
+// KeepFilestore returns true if filestore files for self and dir= mediums
+// should not be deleted by runsc.
+func (o Overlay2) KeepFilestore() bool {
+	return o.keepFilestore
 }
 
 // Enabled returns true if the overlay option is enabled for any mounts.

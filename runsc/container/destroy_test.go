@@ -79,3 +79,54 @@ func TestDestroySelfFilestore(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepFilestore(t *testing.T) {
+	t.Run("self", func(t *testing.T) {
+		mountDir := t.TempDir()
+		c := &Container{
+			ID:            "container",
+			Spec:          &specs.Spec{Root: &specs.Root{Path: mountDir}},
+			Status:        Stopped,
+			Saver:         StateFile{RootDir: t.TempDir(), ID: FullID{SandboxID: "sandbox", ContainerID: "container"}},
+			KeepFilestore: true,
+			allowWrite:    true,
+			GoferMountConfs: specutils.GoferMountConfFlags{
+				{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay},
+			},
+		}
+		filestore := sentryapi.SelfFilestorePath(mountDir, c.sandboxID())
+		if err := os.WriteFile(filestore, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Destroy(); err != nil {
+			t.Fatalf("Destroy() failed: %v", err)
+		}
+		if _, err := os.Stat(filestore); err != nil {
+			t.Errorf("Stat(%q) = %v, want file retained", filestore, err)
+		}
+	})
+
+	for _, keep := range []bool{false, true} {
+		t.Run("dir/keep="+strings.ToLower(map[bool]string{true: "true", false: "false"}[keep]), func(t *testing.T) {
+			filestoreDir := t.TempDir()
+			c := &Container{
+				ID:            "container",
+				KeepFilestore: keep,
+			}
+			f, err := c.createGoferFilestoreInDir("/", filestoreDir)
+			if err != nil {
+				t.Fatalf("createGoferFilestoreInDir failed: %v", err)
+			}
+			name := f.Name()
+			if err := f.Close(); err != nil {
+				t.Fatalf("Close failed: %v", err)
+			}
+			_, statErr := os.Stat(name)
+			if keep && statErr != nil {
+				t.Errorf("Stat(%q) = %v, want file retained", name, statErr)
+			} else if !keep && !os.IsNotExist(statErr) {
+				t.Errorf("Stat(%q) = %v, want not exist", name, statErr)
+			}
+		})
+	}
+}

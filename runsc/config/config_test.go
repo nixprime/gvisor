@@ -95,6 +95,9 @@ func TestFromFlags(t *testing.T) {
 	if err := testFlags.Lookup("app-memory-file-dir").Value.Set("/dev/shm/appmem"); err != nil {
 		t.Errorf("Flag set: %v", err)
 	}
+	if err := testFlags.Lookup("overlay2").Value.Set("root:self,keep-filestore"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
 
 	c, err := NewFromFlags(testFlags)
 	if err != nil {
@@ -105,6 +108,9 @@ func TestFromFlags(t *testing.T) {
 	}
 	if want := "/dev/shm/appmem"; c.AppMemoryFileDir != want {
 		t.Errorf("AppMemoryFileDir=%q, want: %q", c.AppMemoryFileDir, want)
+	}
+	if !c.GetOverlay2().KeepFilestore() {
+		t.Errorf("GetOverlay2().KeepFilestore()=false, want true")
 	}
 	if want := true; c.Debug != want {
 		t.Errorf("Debug=%v, want: %v", c.Debug, want)
@@ -1297,6 +1303,28 @@ func TestParseSerializeOverlay2(t *testing.T) {
 		}
 		if o != want {
 			t.Errorf("got %#v, want %#v", o, want)
+		}
+	})
+	t.Run("Keep filestore", func(t *testing.T) {
+		var o Overlay2
+		if err := o.Set("all:dir=/tmp,keep-filestore,size=1g"); err != nil {
+			t.Fatalf("Set failed: %v", err)
+		}
+		if !o.KeepFilestore() {
+			t.Errorf("KeepFilestore() = false, want true")
+		}
+		if want := "all:dir=/tmp,size=1g,keep-filestore"; o.String() != want {
+			t.Errorf("String() = %q, want %q", o.String(), want)
+		}
+		var roundTrip Overlay2
+		if err := roundTrip.Set(o.String()); err != nil {
+			t.Fatalf("round-trip Set(%q) failed: %v", o.String(), err)
+		}
+		if roundTrip != o {
+			t.Errorf("round-trip got %#v, want %#v", roundTrip, o)
+		}
+		if err := o.Set("root:memory,keep-filestore"); err == nil {
+			t.Errorf("Set(root:memory,keep-filestore) succeeded, want error")
 		}
 	})
 }

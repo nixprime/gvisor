@@ -148,6 +148,9 @@ type Container struct {
 	// following entries are for bind mounts in Spec.Mounts (in the same order).
 	GoferMountConfs specutils.GoferMountConfFlags `json:"goferMountConfs"`
 
+	// KeepFilestore prevents deletion of self and dir= medium filestore files.
+	KeepFilestore bool `json:"keepFilestore,omitempty"`
+
 	//
 	// Fields below this line are not saved in the state file and will not
 	// be preserved across commands.
@@ -281,6 +284,7 @@ func New(conf *config.Config, args Args) (*Container, error) {
 		ConsoleSocket: args.ConsoleSocket,
 		BundleDir:     args.BundleDir,
 		Status:        Creating,
+		KeepFilestore: conf.GetOverlay2().KeepFilestore(),
 		allowWrite:    true, // Never serialized yet, so start writable.
 		CreatedAt:     time.Now(),
 		Owner:         os.Getenv("USER"),
@@ -1208,36 +1212,38 @@ func (c *Container) Destroy() error {
 	}
 
 	// Clean up self-backed filestore files created in their respective mounts.
-	c.forEachSelfMount(func(mountSrc string) {
-		if sb != nil {
-			if hint := sb.MountHints.FindMount(mountSrc); hint != nil && hint.ShouldShareMount() {
-				// Don't delete filestore file for shared mounts. The sandbox owns a
-				// shared master mount which uses this filestore and is shared with
-				// multiple mount points.
-				return
+	if !c.KeepFilestore {
+		c.forEachSelfMount(func(mountSrc string) {
+			if sb != nil {
+				if hint := sb.MountHints.FindMount(mountSrc); hint != nil && hint.ShouldShareMount() {
+					// Don't delete filestore file for shared mounts. The sandbox owns a
+					// shared master mount which uses this filestore and is shared with
+					// multiple mount points.
+					return
+				}
 			}
-		}
-		filestorePath := sentryapi.SelfFilestorePath(mountSrc, c.sandboxID())
-		if err := os.Remove(filestorePath); err != nil && !os.IsNotExist(err) {
-			err = fmt.Errorf("failed to delete filestore file %q: %v", filestorePath, err)
-			log.Warningf("%v", err)
-			errs = append(errs, err.Error())
-		}
-	})
-	if sb != nil && sb.IsRootContainer(c.ID) {
-		// When the root container is being destroyed, we can clean up filestores
-		// used by shared mounts.
-		for _, hint := range sb.MountHints.Mounts {
-			if !hint.ShouldShareMount() {
-				continue
-			}
-			// Assume this is a self-backed shared mount and try to delete the
-			// filestore. Subsequently ignore the ENOENT if the assumption is wrong.
-			filestorePath := sentryapi.SelfFilestorePath(hint.Mount.Source, c.sandboxID())
+			filestorePath := sentryapi.SelfFilestorePath(mountSrc, c.sandboxID())
 			if err := os.Remove(filestorePath); err != nil && !os.IsNotExist(err) {
-				err = fmt.Errorf("failed to delete shared filestore file %q: %v", filestorePath, err)
+				err = fmt.Errorf("failed to delete filestore file %q: %v", filestorePath, err)
 				log.Warningf("%v", err)
 				errs = append(errs, err.Error())
+			}
+		})
+		if sb != nil && sb.IsRootContainer(c.ID) {
+			// When the root container is being destroyed, we can clean up filestores
+			// used by shared mounts.
+			for _, hint := range sb.MountHints.Mounts {
+				if !hint.ShouldShareMount() {
+					continue
+				}
+				// Assume this is a self-backed shared mount and try to delete the
+				// filestore. Subsequently ignore the ENOENT if the assumption is wrong.
+				filestorePath := sentryapi.SelfFilestorePath(hint.Mount.Source, c.sandboxID())
+				if err := os.Remove(filestorePath); err != nil && !os.IsNotExist(err) {
+					err = fmt.Errorf("failed to delete shared filestore file %q: %v", filestorePath, err)
+					log.Warningf("%v", err)
+					errs = append(errs, err.Error())
+				}
 			}
 		}
 	}
@@ -1529,10 +1535,15 @@ func (c *Container) createGoferFilestoreInDir(goferRootfs string, filestoreDir s
 	if err != nil {
 		return nil, fmt.Errorf("failed to create a temporary file inside %q: %v", filestoreDir, err)
 	}
-	if err := unix.Unlink(filestoreFile.Name()); err != nil {
-		return nil, fmt.Errorf("failed to unlink temporary file %q: %v", filestoreFile.Name(), err)
+	if !c.KeepFilestore {
+		if err := unix.Unlink(filestoreFile.Name()); err != nil {
+			_ = filestoreFile.Close()
+			return nil, fmt.Errorf("failed to unlink temporary file %q: %v", filestoreFile.Name(), err)
+		}
+		log.Debugf("Created an unnamed filestore file at %q", filestoreDir)
+	} else {
+		log.Debugf("Created filestore file %q", filestoreFile.Name())
 	}
-	log.Debugf("Created an unnamed filestore file at %q", filestoreDir)
 	return filestoreFile, nil
 }
 
