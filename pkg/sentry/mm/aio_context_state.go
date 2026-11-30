@@ -16,16 +16,9 @@ package mm
 
 import (
 	"context"
-
-	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 // afterLoad is invoked by stateify before the restored context is in use.
 func (aio *AIOContext) afterLoad(context.Context) {
 	aio.requestReady = make(chan struct{}, 1) // +checklocksignore: initialized before publication.
-}
-
-// afterLoad is invoked by stateify.
-func (m *aioMappable) afterLoad(ctx context.Context) {
-	m.mf = pgalloc.MemoryFileFromContext(ctx)
 }

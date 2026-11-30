@@ -55,11 +55,6 @@ func (mm *MemoryManager) afterLoad(ctx goContext.Context) {
 	}
 }
 
-// afterLoad is invoked by stateify.
-func (m *SpecialMappable) afterLoad(ctx goContext.Context) {
-	m.mf = pgalloc.MemoryFileFromContext(ctx)
-}
-
 const (
 	vmaRealPermsRead = 1 << iota
 	vmaRealPermsWrite

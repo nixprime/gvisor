@@ -290,6 +290,18 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 	m.marshalSockAddr(version, pkt, netProto, nicID, hdrView)
 
 	if err := m.rxRingBuffer.writeFrame(slot, hdrView, pktBuf); err != nil {
+		m.mu.Lock()
+		m.rxRingBuffer.clearRxOwner(slot)
+		m.mu.Unlock()
+		stats.DroppedPackets.Increment()
+		m.dropped.Add(1)
+		return true
+	}
+
+	if err := m.rxRingBuffer.writeStatus(slot, status); err != nil {
+		m.mu.Lock()
+		m.rxRingBuffer.clearRxOwner(slot)
+		m.mu.Unlock()
 		stats.DroppedPackets.Increment()
 		m.dropped.Add(1)
 		return true
@@ -297,10 +309,8 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.rxRingBuffer.writeStatus(slot, status); err != nil {
-		stats.DroppedPackets.Increment()
-		m.dropped.Add(1)
-		return true
+	if status&linux.TP_STATUS_USER != 0 {
+		m.rxRingBuffer.clearRxOwner(slot)
 	}
 	m.received.Add(1)
 	m.wq.Notify(waiter.ReadableEvents)

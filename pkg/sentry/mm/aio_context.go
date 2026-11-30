@@ -280,26 +280,24 @@ type aioMappable struct {
 
 	aioMappableRefs
 
-	mf *pgalloc.MemoryFile `state:"nosave"`
-	fr memmap.FileRange
+	alloc pgalloc.MemoryFileAllocatedRange
 }
 
 var aioRingBufferSize = uint64(hostarch.Addr(linux.AIORingSize).MustRoundUp())
 
 func newAIOMappable(ctx context.Context, mf *pgalloc.MemoryFile) (*aioMappable, error) {
-	fr, err := mf.Allocate(aioRingBufferSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
-	if err != nil {
+	m := &aioMappable{}
+	if err := m.alloc.Allocate(mf, aioRingBufferSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)}); err != nil {
 		return nil, err
 	}
-	m := aioMappable{mf: mf, fr: fr}
 	m.InitRefs()
-	return &m, nil
+	return m, nil
 }
 
 // DecRef implements refs.RefCounter.DecRef.
 func (m *aioMappable) DecRef(ctx context.Context) {
 	m.aioMappableRefs.DecRef(func() {
-		m.mf.DecRef(m.fr)
+		m.alloc.Destroy()
 	})
 }
 
@@ -376,19 +374,20 @@ func (m *aioMappable) CopyMapping(ctx context.Context, ms memmap.MappingSpace, s
 
 // Translate implements memmap.Mappable.Translate.
 func (m *aioMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	fr := m.alloc.FileRange()
 	var err error
-	if required.End > m.fr.Length() {
-		if required.Start >= m.fr.Length() {
+	if required.End > fr.Length() {
+		if required.Start >= fr.Length() {
 			return nil, &memmap.BusError{linuxerr.EFAULT}
 		}
 		err = &memmap.BusError{linuxerr.EFAULT}
 	}
-	if source := optional.Intersect(memmap.MappableRange{0, m.fr.Length()}); source.Length() != 0 {
+	if source := optional.Intersect(memmap.MappableRange{0, fr.Length()}); source.Length() != 0 {
 		return []memmap.Translation{
 			{
 				Source: source,
-				File:   m.mf,
-				Offset: m.fr.Start + source.Start,
+				File:   m.alloc.MemoryFile(),
+				Offset: fr.Start + source.Start,
 				Perms:  hostarch.AnyAccess,
 			},
 		}, err

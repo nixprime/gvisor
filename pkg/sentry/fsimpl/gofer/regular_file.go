@@ -248,7 +248,22 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		rw.direct = true
 	}
 
-	n, err := src.CopyInTo(ctx, rw)
+	var n int64
+	rem := src
+	for rem.NumBytes() != 0 {
+		var cur int64
+		cur, err = rem.CopyInTo(ctx, rw)
+		n += cur
+		if mwErr, ok := err.(makeWritableError); ok {
+			if werr := d.inode.fs.mf.MakeFileMappingsWritable(mwErr.required, mwErr.optional); werr != nil {
+				err = werr
+				break
+			}
+			rem = rem.DropFirst64(cur)
+			continue
+		}
+		break
+	}
 	if err != nil {
 		return n, offset + n, err
 	}
@@ -302,11 +317,18 @@ func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64
 		return linuxerr.EINVAL
 	}
 	mr := memmap.MappableRange{pgstart, pgend}
-	var freed []memmap.FileRange
+	type freedMapping struct {
+		mr     memmap.Uint64Range
+		offset uint64
+	}
+	var freed []freedMapping
 
 	d.inode.dataMu.Lock()
-	d.inode.cache.RemoveRangeWith(mr, func(cseg fsutil.FileRangeIterator) {
-		freed = append(freed, memmap.FileRange{cseg.Value(), cseg.Value() + cseg.Range().Length()})
+	d.inode.cache.RemoveRangeWith(mr, func(cseg fsutil.SparseFileBackedMappableIterator) {
+		freed = append(freed, freedMapping{
+			mr:     memmap.Uint64Range(cseg.Range()),
+			offset: cseg.ValuePtr().Offset,
+		})
 	})
 	d.inode.dataMu.Unlock()
 
@@ -317,8 +339,8 @@ func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64
 
 	// Finally free pages removed from the cache.
 	mf := d.inode.fs.mf
-	for _, freedFR := range freed {
-		mf.DecRef(freedFR)
+	for _, fm := range freed {
+		mf.RemoveFileMapping(&d.inode.cache, fm.mr, fm.offset)
 	}
 	return nil
 }
@@ -330,6 +352,15 @@ func (fd *regularFileFD) Write(ctx context.Context, src usermem.IOSequence, opts
 	fd.off = off
 	fd.mu.Unlock()
 	return n, err
+}
+
+type makeWritableError struct {
+	required memmap.FileRange
+	optional memmap.FileRange
+}
+
+func (makeWritableError) Error() string {
+	return "file range requires MakeFileMappingsWritable"
 }
 
 type dentryReadWriter struct {
@@ -384,15 +415,19 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 	memCgID := pgalloc.MemoryCgroupIDFromContext(rw.ctx)
 	mf := rw.d.inode.fs.mf
 	fillCache := mf.ShouldCacheEvictable()
-	var dataMuUnlock func()
-	if fillCache {
+	writeLocked := fillCache
+	if writeLocked {
 		rw.d.inode.dataMu.Lock()
-		dataMuUnlock = rw.d.inode.dataMu.Unlock
 	} else {
 		rw.d.inode.dataMu.RLock()
-		dataMuUnlock = rw.d.inode.dataMu.RUnlock
 	}
-	defer dataMuUnlock()
+	defer func() {
+		if writeLocked {
+			rw.d.inode.dataMu.Unlock()
+		} else {
+			rw.d.inode.dataMu.RUnlock()
+		}
+	}()
 
 	// Compute the range to read (limited by file size and overflow-checked).
 	end := rw.d.inode.size.Load()
@@ -410,16 +445,47 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 		switch {
 		case seg.Ok():
 			// Get internal mappings from the cache.
-			ims, err := mf.MapInternal(seg.FileRangeOf(seg.Range().Intersect(mr)), hostarch.Read)
-			if err != nil {
-				return done, err
+			segMR := seg.Range().Intersect(mr)
+			var ims safemem.BlockSeq
+			var err error
+			if writeLocked {
+				ims, err = seg.GetInternalMappingsLocked(segMR, mf, hostarch.Read)
+			} else if seg.HasInternalMappings(hostarch.Read) {
+				ims = seg.InternalMappingsOfRLocked(segMR)
+			} else {
+				rw.d.inode.dataMu.RUnlock()
+				rw.d.inode.dataMu.Lock()
+				size := rw.d.inode.size.Load()
+				if rw.off >= size {
+					rw.d.inode.dataMu.DowngradeLock()
+					if done == 0 {
+						return 0, io.EOF
+					}
+					return done, nil
+				}
+				if end > size {
+					end = size
+				}
+				seg, gap = rw.d.inode.cache.Find(rw.off)
+				if !seg.Ok() {
+					rw.d.inode.dataMu.DowngradeLock()
+					continue
+				}
+				mr = memmap.MappableRange{rw.off, end}
+				segMR = seg.Range().Intersect(mr)
+				ims, err = seg.GetInternalMappingsLocked(segMR, mf, hostarch.Read)
+				rw.d.inode.dataMu.DowngradeLock()
 			}
-
-			// Copy from internal mappings.
-			n, err := safemem.CopySeq(dsts, ims)
-			done += n
-			rw.off += n
-			dsts = dsts.DropFirst64(n)
+			if !ims.IsEmpty() {
+				// Copy from internal mappings.
+				n, cerr := safemem.CopySeq(dsts, ims)
+				done += n
+				rw.off += n
+				dsts = dsts.DropFirst64(n)
+				if cerr != nil {
+					return done, cerr
+				}
+			}
 			if err != nil {
 				return done, err
 			}
@@ -465,7 +531,7 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 				}
 
 				// Continue.
-				seg, gap = gap.NextSegment(), fsutil.FileRangeGapIterator{}
+				seg, gap = gap.NextSegment(), fsutil.SparseFileBackedMappableGapIterator{}
 			}
 		}
 	}
@@ -524,19 +590,33 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		case seg.Ok():
 			// Get internal mappings from the cache.
 			segMR := seg.Range().Intersect(mr)
-			ims, err := mf.MapInternal(seg.FileRangeOf(segMR), hostarch.Write)
-			if err != nil {
-				retErr = err
-				goto exitLoop
+			fr := seg.FileRangeOf(segMR)
+			segFR := seg.FileRange()
+			ims, err := seg.GetInternalMappingsLocked(segMR, mf, hostarch.Write)
+			var n uint64
+			if !ims.IsEmpty() {
+				var cerr error
+				n, cerr = safemem.CopySeq(ims, srcs)
+				done += n
+				rw.off += n
+				srcs = srcs.DropFirst64(n)
+				rw.d.inode.dirty.MarkDirty(memmap.MappableRange{Start: segMR.Start, End: segMR.Start + n})
+				if cerr != nil {
+					retErr = cerr
+					goto exitLoop
+				}
 			}
-
-			// Copy to internal mappings.
-			n, err := safemem.CopySeq(ims, srcs)
-			done += n
-			rw.off += n
-			srcs = srcs.DropFirst64(n)
-			rw.d.inode.dirty.MarkDirty(segMR)
 			if err != nil {
+				if _, ok := err.(memmap.CallMakeFileMappingsWritableError); ok {
+					pageMask := uint64(hostarch.PageSize - 1)
+					remStart := (fr.Start + n) &^ pageMask
+					remEnd := (fr.End + pageMask) &^ pageMask
+					retErr = makeWritableError{
+						required: memmap.FileRange{Start: remStart, End: remEnd},
+						optional: segFR,
+					}
+					goto exitLoop
+				}
 				retErr = err
 				goto exitLoop
 			}
@@ -562,7 +642,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			}
 
 			// Continue.
-			seg, gap = gap.NextSegment(), fsutil.FileRangeGapIterator{}
+			seg, gap = gap.NextSegment(), fsutil.SparseFileBackedMappableGapIterator{}
 		}
 	}
 exitLoop:

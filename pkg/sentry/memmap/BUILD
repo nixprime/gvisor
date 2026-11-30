@@ -42,6 +42,17 @@ go_template_instance(
     },
 )
 
+go_template_instance(
+    name = "uint64_range",
+    out = "uint64_range.go",
+    package = "memmap",
+    prefix = "Uint64",
+    template = "//pkg/segment:generic_range",
+    types = {
+        "T": "uint64",
+    },
+)
+
 go_library(
     name = "memmap",
     srcs = [
@@ -51,6 +62,7 @@ go_library(
         "mapping_set.go",
         "mapping_set_impl.go",
         "memmap.go",
+        "uint64_range.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [

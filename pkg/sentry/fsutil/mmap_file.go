@@ -29,14 +29,14 @@ import (
 // of an implementation of memmap.Mappable.
 type MmapFile interface {
 	memmap.File
-	// File.IncRef may be called on pages without an existing reference as long
-	// as MappableRelease has not been called.
+	// File.AddFileMapping and File.PinPages may be called on pages without an
+	// existing mapping or pin as long as MappableRelease has not been called.
 
 	// SetFD sets the file descriptor represented by the MmapFile. It must be
 	// called on zero-value (implementations of) MmapFile before first use. If
 	// fd >= 0, the MmapFile takes ownership of the file descriptor fd, i.e. fd
 	// will be closed when the MmapFile is no longer in use. If fd < 0,
-	// MapInternal and DataFD can never succeed, but the MmapFile is
+	// MapInternal and DataFDs can never succeed, but the MmapFile is
 	// nevertheless a valid memmap.File.
 	//
 	// After save/restore, the file descriptor is reset to -1, and SetFD may be
@@ -45,11 +45,16 @@ type MmapFile interface {
 	// Preconditions: MappableRelease has never been called.
 	SetFD(fd int)
 
+	// FD returns the file descriptor represented by the MmapFile. The returned
+	// file descriptor should not be used to implement
+	// platform.AddressSpace.MapFile; use DataFDs instead.
+	FD() int
+
 	// MappableRelease is called by the memmap.Mappable that is the nominal
 	// owner of the represented file descriptor, to indicate that the Mappable
 	// is being destroyed. The MmapFile retains ownership of the file
-	// descriptor, and remains a valid memmap.File, until all page references
-	// are dropped.
+	// descriptor, and remains a valid memmap.File, until all page mappings and
+	// pins are dropped.
 	MappableRelease()
 }
 
@@ -84,13 +89,39 @@ retry:
 	}
 }
 
-// IncRef implements memmap.File.IncRef.
-func (r *MmapFileRefs) IncRef(fr memmap.FileRange, memCgID uint32) {
+// AddFileMapping implements memmap.File.AddFileMapping.
+func (r *MmapFileRefs) AddFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64, at hostarch.AccessType, memCgID uint32) bool {
+	r.incRef(memmap.FileRange{offset, offset + mr.Length()})
+	return false
+}
+
+// RemoveFileMapping implements memmap.File.RemoveFileMapping.
+func (r *MmapFileRefs) RemoveFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64) {
+	r.decRef(memmap.FileRange{offset, offset + mr.Length()})
+}
+
+// PinPages implements memmap.File.PinPages.
+func (r *MmapFileRefs) PinPages(fr memmap.FileRange, memCgID uint32) error {
+	r.incRef(fr)
+	return nil
+}
+
+// UnpinPages implements memmap.File.UnpinPages.
+func (r *MmapFileRefs) UnpinPages(fr memmap.FileRange) {
+	r.decRef(fr)
+}
+
+// MakeFileMappingsWritable implements memmap.File.MakeFileMappingsWritable.
+func (r *MmapFileRefs) MakeFileMappingsWritable(required, optional memmap.FileRange) error {
+	return nil
+}
+
+func (r *MmapFileRefs) incRef(fr memmap.FileRange) {
 	n := int64(fr.Length() >> hostarch.PageShift)
 retry:
 	refs := r.refs.Load()
 	if refs == math.MinInt64 {
-		panic("IncRef called with zero references after MappableRelease")
+		panic("incRef called with zero references after MappableRelease")
 	}
 	if realRefs := refs & math.MaxInt64; realRefs+n < realRefs {
 		panic(fmt.Sprintf("fsutil.MmapFileRefs reference count %d (%#x) + %d (%v) overflows", realRefs, refs, n, fr))
@@ -100,8 +131,7 @@ retry:
 	}
 }
 
-// DecRef implements memmap.File.DecRef.
-func (r *MmapFileRefs) DecRef(fr memmap.FileRange) {
+func (r *MmapFileRefs) decRef(fr memmap.FileRange) {
 	n := int64(fr.Length() >> hostarch.PageShift)
 retry:
 	refs := r.refs.Load()

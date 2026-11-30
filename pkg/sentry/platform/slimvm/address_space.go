@@ -144,13 +144,22 @@ func (as *addressSpace) mapHost(addr hostarch.Addr, m hostMapEntry, at hostarch.
 }
 
 // MapFile implements platform.AddressSpace.MapFile.
-func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
-	as.mu.Lock()
-	defer as.mu.Unlock()
+func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, required, optional memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	// We greedily create PTEs in MapFile, so extremely large mappings can be
+	// expensive. Limit optional mappings to 16 MiB.
+	const (
+		mapUnit     = 16 << 20
+		mapUnitMask = mapUnit - 1
+	)
+	optStart := max(required.Start&^mapUnitMask, optional.Start)
+	optEnd := optional.End
+	if end := (required.End + mapUnitMask) &^ mapUnitMask; end >= required.End && end < optEnd {
+		optEnd = end
+	}
+	addr += hostarch.Addr(optStart - optional.Start)
+	optional = memmap.FileRange{Start: optStart, End: optEnd}
 
-	// Get mappings in the sentry's address space, which are guaranteed to be
-	// valid as long as a reference is held on the mapped pages (which is in
-	// turn required by AddressSpace.MapFile precondition).
+	// Get mappings in the sentry's address space without holding as.mu.
 	//
 	// If precommit is true, we will touch mappings to commit them, so ensure
 	// that mappings are readable from sentry context.
@@ -158,13 +167,17 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	// We don't execute from application file-mapped memory, and guest page
 	// tables don't care if we have execute permission (but they do need pages
 	// to be readable).
-	bs, err := f.MapInternal(fr, hostarch.AccessType{
+	start, bs, err := f.MapInternal(required, optional, hostarch.AccessType{
 		Read:  at.Read || at.Execute || precommit,
 		Write: at.Write,
 	})
 	if err != nil {
 		return err
 	}
+	addr += hostarch.Addr(start - optional.Start)
+
+	as.mu.Lock()
+	defer as.mu.Unlock()
 
 	// Map the mappings in the sentry's address space (guest physical memory)
 	// into the application's address space (guest virtual memory).

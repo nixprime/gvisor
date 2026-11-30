@@ -235,6 +235,7 @@ func (i *inode) afterLoad(goContext.Context) {
 	i.readFD = atomicbitops.FromInt32(-1)
 	i.writeFD = atomicbitops.FromInt32(-1)
 	i.mmapFD = atomicbitops.FromInt32(-1)
+	i.cache.Init(&i.dataMu)
 }
 
 // afterLoad is invoked by stateify.

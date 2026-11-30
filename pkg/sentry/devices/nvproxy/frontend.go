@@ -768,7 +768,8 @@ func mirrorAppRange(ctx context.Context, t *kernel.Task, ar hostarch.AddrRange, 
 	var m uintptr
 	if len(prs) == 1 {
 		pr := prs[0]
-		ims, err := pr.File.MapInternal(memmap.FileRange{pr.Offset, pr.Offset + uint64(pr.Source.Length())}, at)
+		fr := pr.FileRange()
+		_, ims, err := pr.File.MapInternal(fr, fr, at)
 		if err != nil {
 			return appMirror{}, 0, err
 		}
@@ -802,7 +803,8 @@ func mirrorAppRange(ctx context.Context, t *kernel.Task, ar hostarch.AddrRange, 
 		// Mirror application mappings into the reserved range.
 		sentryAddr := m
 		for _, pr := range prs {
-			ims, err := pr.File.MapInternal(memmap.FileRange{pr.Offset, pr.Offset + uint64(pr.Source.Length())}, at)
+			fr := pr.FileRange()
+			_, ims, err := pr.File.MapInternal(fr, fr, at)
 			if err != nil {
 				return appMirror{}, 0, err
 			}

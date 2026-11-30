@@ -26,9 +26,9 @@ import (
 )
 
 // MapInternal implements memmap.File.MapInternal.
-func (mf *frontendFDMemmapFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+func (mf *frontendFDMemmapFile) MapInternal(required, optional memmap.FileRange, at hostarch.AccessType) (uint64, safemem.BlockSeq, error) {
 	if at.Execute {
-		return safemem.BlockSeq{}, linuxerr.EACCES
+		return 0, safemem.BlockSeq{}, linuxerr.EACCES
 	}
 
 	mf.mmapMu.Lock()
@@ -37,7 +37,7 @@ func (mf *frontendFDMemmapFile) MapInternal(fr memmap.FileRange, at hostarch.Acc
 		if mf.mmapLength == 0 {
 			// This shouldn't be possible.
 			log.Traceback("nvproxy: frontendFDMemmapFile.MapInternal() called before NV_ESC_RM_MAP_MEMORY or NV_ESC_RM_ALLOC_MEMORY+NV01_MEMORY_SYSTEM")
-			return safemem.BlockSeq{}, linuxerr.EINVAL
+			return 0, safemem.BlockSeq{}, linuxerr.EINVAL
 		}
 		// Nvidia kernel driver:
 		// kernel-open/nvidia/nv-mmap.c:nvidia_mmap_helper() requires vm_pgoff
@@ -46,13 +46,14 @@ func (mf *frontendFDMemmapFile) MapInternal(fr memmap.FileRange, at hostarch.Acc
 		// mmapLength here).
 		m, _, errno := unix.Syscall6(unix.SYS_MMAP, 0 /* addr */, uintptr(mf.mmapLength), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED, uintptr(mf.hostFD), 0 /* offset */)
 		if errno != 0 {
-			return safemem.BlockSeq{}, errno
+			return 0, safemem.BlockSeq{}, errno
 		}
 		mf.mmapInternal = m
 	}
 	mappedFR := memmap.FileRange{0, hostarch.MustPageRoundUp(mf.mmapLength)}
-	if !mappedFR.IsSupersetOf(fr) {
-		return safemem.BlockSeq{}, linuxerr.EINVAL
+	fr := optional.Intersect(mappedFR)
+	if !fr.IsSupersetOf(required) {
+		return 0, safemem.BlockSeq{}, linuxerr.EINVAL
 	}
 	// mmap_context::prot is determined internally during NV_ESC_RM_MAP_MEMORY
 	// (see
@@ -61,5 +62,5 @@ func (mf *frontendFDMemmapFile) MapInternal(fr memmap.FileRange, at hostarch.Acc
 	// PROT_WRITE on a read-only mapping will succeed at mmap time but fault at
 	// write time. Thus, these mappings should use safecopy (i.e.
 	// BlockFromUnsafePointer rather than BlockFromSafePointer).
-	return safemem.BlockSeqOf(safemem.BlockFromUnsafePointer(unsafe.Pointer(mf.mmapInternal+uintptr(fr.Start)), int(fr.Length()))), nil
+	return fr.Start, safemem.BlockSeqOf(safemem.BlockFromUnsafePointer(unsafe.Pointer(mf.mmapInternal+uintptr(fr.Start)), int(fr.Length()))), nil
 }

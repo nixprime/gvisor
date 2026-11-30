@@ -146,6 +146,7 @@ func (fs *filesystem) newSyntheticDentry(opts *createSyntheticOpts) *dentry {
 			nlink:      atomicbitops.FromUint32(2),
 		},
 	}
+	child.inode.cache.Init(&child.inode.dataMu)
 	switch opts.mode.FileType() {
 	case linux.S_IFDIR:
 		// Nothing else needs to be done.

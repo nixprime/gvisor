@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
-	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 )
 
@@ -44,7 +44,7 @@ type sysmsgThread struct {
 	context *platformContext
 
 	// stackRange is a sysmsg stack in the memory file.
-	stackRange memmap.FileRange
+	stackRange pgalloc.MemoryFileAllocatedRange
 
 	// fpuStateToMsgOffset is the offset of a thread fpu state relative to sysmsg.
 	fpuStateToMsgOffset uint64
@@ -62,13 +62,14 @@ func (p *sysmsgThread) mapStack(addr uintptr, readOnly bool) error {
 	if !readOnly {
 		prot |= unix.PROT_WRITE
 	}
+	fr := p.stackRange.FileRange()
 	_, err := p.thread.syscallIgnoreInterrupt(&p.thread.initRegs, unix.SYS_MMAP,
 		arch.SyscallArgument{Value: addr},
-		arch.SyscallArgument{Value: uintptr(p.stackRange.Length())},
+		arch.SyscallArgument{Value: uintptr(fr.Length())},
 		arch.SyscallArgument{Value: prot},
 		arch.SyscallArgument{Value: unix.MAP_SHARED | unix.MAP_FILE | unix.MAP_FIXED},
-		arch.SyscallArgument{Value: uintptr(p.subproc.memoryFile.FD())},
-		arch.SyscallArgument{Value: uintptr(p.stackRange.Start)})
+		arch.SyscallArgument{Value: p.subproc.memoryFile.File().Fd()},
+		arch.SyscallArgument{Value: uintptr(fr.Start)})
 	return err
 }
 

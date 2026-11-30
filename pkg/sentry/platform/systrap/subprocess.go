@@ -65,6 +65,10 @@ var (
 	maxStubUserAddress = maximumUserAddress - maxRandomOffsetOfStubAddress
 )
 
+// If checkInvariants is true, perform runtime checks for invariants expected
+// by the systrap package.
+const checkInvariants = false
+
 // Linux kernel errnos which "should never be seen by user programs", but will
 // be revealed to ptrace syscall exit tracing.
 //
@@ -151,6 +155,7 @@ type subprocess struct {
 	// threadContextRegion defines the ThreadContext memory region start
 	// within the sentry address space.
 	threadContextRegion uintptr
+	threadContextAlloc  pgalloc.MemoryFileAllocatedRange
 
 	// memoryFile is used to allocate a sysmsg stack which is shared between a
 	// stub process and the Sentry.
@@ -185,7 +190,8 @@ type subprocess struct {
 
 	// contextQueue is a queue of all contexts that are ready to switch back to
 	// user mode.
-	contextQueue *contextQueue
+	contextQueue      *contextQueue
+	contextQueueAlloc pgalloc.MemoryFileAllocatedRange
 
 	// aliveMu synchronizes active subprocess operations with termination.
 	aliveMu sync.RWMutex
@@ -453,8 +459,9 @@ func (s *subprocess) mapSharedRegions() {
 	}
 
 	// Map shared regions into the sentry.
-	contextQueueFR, contextQueue := mmapContextQueueForSentry(s.memoryFile, opts)
+	contextQueue := s.mmapContextQueueForSentry(opts)
 	contextQueue.init()
+	contextQueueFR := s.contextQueueAlloc.FileRange()
 
 	// Map thread context region into the syscall thread.
 	_, err := s.syscallThread.syscall(
@@ -463,7 +470,7 @@ func (s *subprocess) mapSharedRegions() {
 		arch.SyscallArgument{Value: uintptr(contextQueueFR.Length())},
 		arch.SyscallArgument{Value: uintptr(unix.PROT_READ | unix.PROT_WRITE)},
 		arch.SyscallArgument{Value: uintptr(unix.MAP_SHARED | unix.MAP_FILE | unix.MAP_FIXED)},
-		arch.SyscallArgument{Value: uintptr(s.memoryFile.FD())},
+		arch.SyscallArgument{Value: s.memoryFile.File().Fd()},
 		arch.SyscallArgument{Value: uintptr(contextQueueFR.Start)})
 	if err != nil {
 		panic(fmt.Sprintf("failed to mmap context queue region into syscall thread: %v", err))
@@ -472,17 +479,17 @@ func (s *subprocess) mapSharedRegions() {
 	s.contextQueue = contextQueue
 
 	// Map thread context region into the sentry.
-	threadContextFR, err := s.memoryFile.Allocate(uint64(stubContextRegionLen), opts)
-	if err != nil {
+	if err := s.threadContextAlloc.Allocate(s.memoryFile, uint64(stubContextRegionLen), opts); err != nil {
 		panic("failed to allocate a new subprocess context memory region")
 	}
+	threadContextFR := s.threadContextAlloc.FileRange()
 	sentryThreadContextRegionAddr, errno := hostsyscall.RawSyscall6(
 		unix.SYS_MMAP,
 		0,
 		uintptr(threadContextFR.Length()),
 		unix.PROT_WRITE|unix.PROT_READ,
 		unix.MAP_SHARED|unix.MAP_FILE,
-		uintptr(s.memoryFile.FD()), uintptr(threadContextFR.Start))
+		s.memoryFile.File().Fd(), uintptr(threadContextFR.Start))
 	if errno != 0 {
 		panic(fmt.Sprintf("mmap failed for subprocess context memory region: %v", errno))
 	}
@@ -494,7 +501,7 @@ func (s *subprocess) mapSharedRegions() {
 		arch.SyscallArgument{Value: uintptr(threadContextFR.Length())},
 		arch.SyscallArgument{Value: uintptr(unix.PROT_READ | unix.PROT_WRITE)},
 		arch.SyscallArgument{Value: uintptr(unix.MAP_SHARED | unix.MAP_FILE | unix.MAP_FIXED)},
-		arch.SyscallArgument{Value: uintptr(s.memoryFile.FD())},
+		arch.SyscallArgument{Value: s.memoryFile.File().Fd()},
 		arch.SyscallArgument{Value: uintptr(threadContextFR.Start)}); err != nil {
 		panic(fmt.Sprintf("failed to mmap context queue region into syscall thread: %v", err))
 	}
@@ -1107,8 +1114,13 @@ func (s *subprocess) syscall(sysno uintptr, args ...arch.SyscallArgument) (uintp
 }
 
 // MapFile implements platform.AddressSpace.MapFile.
-func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
-	fd, err := f.DataFD(fr)
+func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, required, optional memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	fdrs, err := f.DataFDs(required, optional, at)
+	if checkInvariants {
+		if checkErr := memmap.CheckDataFDsResult(required, optional, fdrs, err); checkErr != nil {
+			panic(fmt.Sprintf("File(%T).DataFDs(%v, %v, %v): %v", f, required, optional, at, checkErr))
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1116,15 +1128,21 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 	if precommit {
 		flags |= unix.MAP_POPULATE
 	}
-	_, err = s.syscall(
-		unix.SYS_MMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(fr.Length())},
-		arch.SyscallArgument{Value: uintptr(at.Prot())},
-		arch.SyscallArgument{Value: uintptr(flags | unix.MAP_SHARED | unix.MAP_FIXED)},
-		arch.SyscallArgument{Value: uintptr(fd)},
-		arch.SyscallArgument{Value: uintptr(fr.Start)})
-	return err
+	for ; !fdrs.IsEmpty(); fdrs = fdrs.Tail() {
+		fdr := fdrs.Head()
+		fdrAddr := addr + hostarch.Addr(fdr.Start-optional.Start)
+		if _, err := s.syscall(
+			unix.SYS_MMAP,
+			arch.SyscallArgument{Value: uintptr(fdrAddr)},
+			arch.SyscallArgument{Value: uintptr(fdr.Length())},
+			arch.SyscallArgument{Value: uintptr(at.Prot())},
+			arch.SyscallArgument{Value: uintptr(flags | unix.MAP_SHARED | unix.MAP_FIXED)},
+			arch.SyscallArgument{Value: uintptr(fdr.FD)},
+			arch.SyscallArgument{Value: uintptr(fdr.Start)}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Unmap implements platform.AddressSpace.Unmap.
@@ -1213,10 +1231,14 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 		Kind: usage.System,
 		Dir:  pgalloc.TopDown,
 	}
-	fr, err := s.memoryFile.Allocate(uint64(sysmsg.PerThreadSharedStackSize), opts)
-	if err != nil {
+	sysThread := &sysmsgThread{
+		thread:  p,
+		subproc: s,
+	}
+	if err := sysThread.stackRange.Allocate(s.memoryFile, uint64(sysmsg.PerThreadSharedStackSize), opts); err != nil {
 		return fmt.Errorf("failed to allocate a new stack: %w", err)
 	}
+	fr := sysThread.stackRange.FileRange()
 	defer func() {
 		if success {
 			return
@@ -1228,13 +1250,8 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 			s.kickSysmsgMu.Unlock()
 			return
 		}
-		s.memoryFile.DecRef(fr)
+		sysThread.stackRange.Destroy()
 	}()
-	sysThread := &sysmsgThread{
-		thread:     p,
-		subproc:    s,
-		stackRange: fr,
-	}
 	// Use the sysmsgStackID as a handle on this thread instead of host tid in
 	// order to be able to reliably specify invalidThreadID.
 	threadID := uint32(p.sysmsgStackID)
@@ -1246,7 +1263,7 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 		sysmsg.PerThreadSharedStackSize,
 		unix.PROT_WRITE|unix.PROT_READ,
 		unix.MAP_SHARED|unix.MAP_FILE,
-		uintptr(s.memoryFile.FD()), uintptr(fr.Start))
+		s.memoryFile.File().Fd(), uintptr(fr.Start))
 	if errno != 0 {
 		return fmt.Errorf("mmap failed: %w", errno)
 	}

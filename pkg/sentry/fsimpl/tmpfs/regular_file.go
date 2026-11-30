@@ -73,7 +73,7 @@ type regularFile struct {
 	// the file's data.
 	//
 	// Protected by dataMu.
-	data fsutil.FileRangeSet
+	data fsutil.SparseFileBackedMappable
 
 	// seals represents file seals on this inode.
 	//
@@ -122,6 +122,7 @@ func (fs *filesystem) newRegularFile(kuid auth.KUID, kgid auth.KGID, mode linux.
 		seals:           linux.F_SEAL_SEAL,
 		huge:            fs.huge,
 	}
+	file.data.Init(&file.dataMu)
 	err := file.inode.init(file, fs, kuid, kgid, linux.S_IFREG|mode, parentDir)
 	if err != nil {
 		return nil, err
@@ -655,7 +656,22 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 
 	// Perform the write.
 	rw := getRegularFileReadWriter(f, offset, pgalloc.MemoryCgroupIDFromContext(ctx))
-	n, err := src.CopyInTo(ctx, rw)
+	var n int64
+	rem := src
+	for rem.NumBytes() != 0 {
+		var cur int64
+		cur, err = rem.CopyInTo(ctx, rw)
+		n += cur
+		if mwErr, ok := err.(makeWritableError); ok {
+			if werr := f.inode.fs.mf.MakeFileMappingsWritable(mwErr.required, mwErr.optional); werr != nil {
+				err = werr
+				break
+			}
+			rem = rem.DropFirst64(cur)
+			continue
+		}
+		break
+	}
 
 	f.inode.touchCMtimeLocked()
 	for {
@@ -774,10 +790,45 @@ func (rw *regularFileReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, er
 		mr := memmap.MappableRange{uint64(rw.off), uint64(end)}
 		switch {
 		case seg.Ok():
-			// Get internal mappings.
-			ims, err := rw.file.inode.fs.mf.MapInternal(seg.FileRangeOf(seg.Range().Intersect(mr)), hostarch.Read)
-			if err != nil {
-				return done, err
+			segMR := seg.Range().Intersect(mr)
+			var ims safemem.BlockSeq
+			if seg.HasInternalMappings(hostarch.Read) {
+				ims = seg.InternalMappingsOfRLocked(segMR)
+			} else {
+				rw.file.dataMu.RUnlock()
+				rw.file.dataMu.Lock()
+				size = rw.file.size.RacyLoad()
+				if rw.off >= size {
+					rw.file.dataMu.DowngradeLock()
+					if done == 0 {
+						return 0, io.EOF
+					}
+					return done, nil
+				}
+				if end > size {
+					end = size
+				}
+				seg, gap = rw.file.data.Find(uint64(rw.off))
+				if !seg.Ok() {
+					rw.file.dataMu.DowngradeLock()
+					continue
+				}
+				mr = memmap.MappableRange{uint64(rw.off), uint64(end)}
+				segMR = seg.Range().Intersect(mr)
+				var err error
+				ims, err = seg.GetInternalMappingsLocked(segMR, rw.file.inode.fs.mf, hostarch.Read)
+				rw.file.dataMu.DowngradeLock()
+				if err != nil {
+					if !ims.IsEmpty() {
+						n, cerr := safemem.CopySeq(dsts, ims)
+						done += n
+						rw.off += uint64(n)
+						if cerr != nil {
+							return done, cerr
+						}
+					}
+					return done, err
+				}
 			}
 
 			// Copy from internal mappings.
@@ -805,7 +856,7 @@ func (rw *regularFileReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, er
 			}
 
 			// Continue.
-			seg, gap = gap.NextSegment(), fsutil.FileRangeGapIterator{}
+			seg, gap = gap.NextSegment(), fsutil.SparseFileBackedMappableGapIterator{}
 		}
 	}
 	return done, nil
@@ -874,12 +925,24 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		mr := memmap.MappableRange{uint64(rw.off), uint64(end)}
 		switch {
 		case seg.Ok():
-			fr := seg.FileRangeOf(seg.Range().Intersect(mr))
-			n, err := rw.writeToMF(fr, srcs)
+			segMR := seg.Range().Intersect(mr)
+			fr := seg.FileRangeOf(segMR)
+			segFR := seg.FileRange()
+			n, err := rw.writeToMF(seg, segMR, srcs)
 			done += n
 			rw.off += uint64(n)
 			srcs = srcs.DropFirst64(n)
 			if err != nil {
+				if _, ok := err.(memmap.CallMakeFileMappingsWritableError); ok {
+					pageMask := uint64(hostarch.PageSize - 1)
+					remStart := (fr.Start + n) &^ pageMask
+					remEnd := (fr.End + pageMask) &^ pageMask
+					retErr = makeWritableError{
+						required: memmap.FileRange{Start: remStart, End: remEnd},
+						optional: segFR,
+					}
+					goto exitLoop
+				}
 				retErr = err
 				goto exitLoop
 			}
@@ -918,7 +981,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 				// useless disk writebacks.
 				allocMode = pgalloc.AllocateCallerIndirectCommit
 			}
-			fr, err := fs.mf.Allocate(gapMR.Length(), pgalloc.AllocOpts{
+			fr, err := fs.mf.Allocate(&rw.file.data, memmap.Uint64Range(gapMR), hostarch.ReadWrite, pgalloc.AllocOpts{
 				Kind:    rw.file.memoryUsageKind,
 				MemCgID: rw.memCgID,
 				Mode:    allocMode,
@@ -935,7 +998,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 			}
 
 			// Write to that memory as usual.
-			seg, gap = rw.file.data.Insert(gap, gapMR, fr.Start), fsutil.FileRangeGapIterator{}
+			seg, gap = rw.file.data.InsertFileRange(gap, gapMR, fr.Start), fsutil.SparseFileBackedMappableGapIterator{}
 		default:
 			panic("unreachable")
 		}
@@ -950,6 +1013,15 @@ exitLoop:
 	return done, retErr
 }
 
+type makeWritableError struct {
+	required memmap.FileRange
+	optional memmap.FileRange
+}
+
+func (makeWritableError) Error() string {
+	return "file range requires MakeFileMappingsWritable"
+}
+
 // hostWriteThreshold is the smallest contiguous write to a disk-backed
 // MemoryFile that is issued as a host write syscall rather than copied
 // through the internal mapping. Disk-backed pages are not pre-populated, so
@@ -960,30 +1032,39 @@ exitLoop:
 // nothing when copied.
 var hostWriteThreshold = 16 * uint64(hostarch.PageSize)
 
-func (rw *regularFileReadWriter) writeToMF(fr memmap.FileRange, srcs safemem.BlockSeq) (uint64, error) {
+func (rw *regularFileReadWriter) writeToMF(seg fsutil.SparseFileBackedMappableIterator, segMR memmap.MappableRange, srcs safemem.BlockSeq) (uint64, error) {
 	mf := rw.file.inode.fs.mf
+	fr := seg.FileRangeOf(segMR)
+	segFR := seg.FileRange()
 	if mf.IsDiskBacked() && fr.Length() >= hostWriteThreshold {
-		return hostWriteToMF(mf, fr, srcs)
+		return hostWriteToMF(mf, segFR, fr, srcs)
 	}
 	// Get internal mappings.
-	ims, err := mf.MapInternal(fr, hostarch.Write)
-	if err != nil {
+	ims, err := seg.GetInternalMappingsLocked(segMR, mf, hostarch.Write)
+	if ims.IsEmpty() {
 		return 0, err
 	}
 	if !mf.IsDiskBacked() {
 		// Copy to internal mappings.
-		return safemem.CopySeq(ims, srcs)
+		n, cerr := safemem.CopySeq(ims, srcs)
+		if cerr != nil {
+			return n, cerr
+		}
+		return n, err
 	}
 	// When a page of a disk-backed MemoryFile is touched, the host may have
 	// to allocate disk space for it. If it cannot do this (for example,
 	// because the host filesystem is full), it raises SIGBUS. Thus, copy
 	// with safecopy. If the copy fails, write the remaining data with a host
 	// write syscall, which returns the host error (for example, ENOSPC).
-	n, err := safemem.CopySeqToUnsafe(ims, srcs)
-	if err == nil {
-		return n, nil
+	n, cerr := safemem.CopySeqToUnsafe(ims, srcs)
+	if cerr == nil {
+		return n, err
 	}
-	m, err := hostWriteToMF(mf, memmap.FileRange{Start: fr.Start + n, End: fr.End}, srcs.DropFirst64(n))
+	m, werr := hostWriteToMF(mf, segFR, memmap.FileRange{Start: fr.Start + n, End: fr.Start + ims.NumBytes()}, srcs.DropFirst64(n))
+	if werr != nil {
+		return n + m, werr
+	}
 	return n + m, err
 }
 
@@ -992,18 +1073,33 @@ func (rw *regularFileReadWriter) writeToMF(fr memmap.FileRange, srcs safemem.Blo
 //
 // Preconditions:
 //   - fr.Length() != 0.
+//   - segFR.IsSupersetOf(fr) and segFR is page-aligned.
 //   - !srcs.IsEmpty().
-func hostWriteToMF(mf *pgalloc.MemoryFile, fr memmap.FileRange, srcs safemem.BlockSeq) (uint64, error) {
-	fd, err := mf.DataFD(fr)
-	if err != nil {
+func hostWriteToMF(mf *pgalloc.MemoryFile, segFR, fr memmap.FileRange, srcs safemem.BlockSeq) (uint64, error) {
+	pageMask := uint64(hostarch.PageSize - 1)
+	alignedFR := memmap.FileRange{
+		Start: fr.Start &^ pageMask,
+		End:   (fr.End + pageMask) &^ pageMask,
+	}
+	fds, err := mf.DataFDs(alignedFR, segFR, hostarch.Write)
+	if fds.IsEmpty() {
 		return 0, err
 	}
-	return hostfd.Pwritev2(
-		int32(fd),                     // fd
-		srcs.TakeFirst64(fr.Length()), // srcs
-		int64(fr.Start),               // offset
-		0,                             // flags
+	fdr := fds.Head()
+	writeLen := min(fr.Length(), fdr.End-fr.Start)
+	n, werr := hostfd.Pwritev2(
+		int32(fdr.FD),              // fd
+		srcs.TakeFirst64(writeLen), // srcs
+		int64(fr.Start),            // offset
+		0,                          // flags
 	)
+	if werr != nil {
+		return n, werr
+	}
+	if n == writeLen && writeLen < fr.Length() && err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 // GetSeals returns the current set of seals on a memfd inode.

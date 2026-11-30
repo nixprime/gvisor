@@ -529,13 +529,13 @@ func TestRegularFileDirectWriteZeroLength(t *testing.T) {
 
 	d := fd.Dentry().Impl().(*dentry)
 	mf := d.inode.fs.mf
-	fr, err := mf.Allocate(2*pageSize, pgalloc.AllocOpts{})
+	wantCacheMR := memmap.MappableRange{Start: 0, End: 2 * pageSize}
+	fr, err := mf.Allocate(&d.inode.cache, memmap.Uint64Range(wantCacheMR), hostarch.ReadWrite, pgalloc.AllocOpts{})
 	if err != nil {
 		t.Fatalf("mf.Allocate: %v", err)
 	}
-	wantCacheMR := memmap.MappableRange{Start: 0, End: 2 * pageSize}
 	d.inode.dataMu.Lock()
-	d.inode.cache.InsertRange(wantCacheMR, fr.Start)
+	d.inode.cache.InsertFileRange(d.inode.cache.FirstGap(), wantCacheMR, fr.Start)
 	d.inode.dataMu.Unlock()
 	defer func() {
 		d.inode.dataMu.Lock()
@@ -565,7 +565,7 @@ func TestRegularFileDirectWriteZeroLength(t *testing.T) {
 		}
 		d.inode.dataMu.RLock()
 		cseg := d.inode.cache.FirstSegment()
-		cacheOK := cseg.Ok() && cseg.Range() == wantCacheMR && cseg.Value() == fr.Start && !cseg.NextSegment().Ok()
+		cacheOK := cseg.Ok() && cseg.Range() == wantCacheMR && cseg.FileRange() == fr && !cseg.NextSegment().Ok()
 		d.inode.dataMu.RUnlock()
 		if !cacheOK {
 			t.Fatalf("PWrite(offset=%#x, len=0) altered cache", offset)

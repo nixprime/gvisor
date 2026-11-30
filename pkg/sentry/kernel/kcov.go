@@ -113,8 +113,7 @@ func (kcov *Kcov) TaskWork(t *Task) {
 	}
 
 	rw := &kcovReadWriter{
-		mf: kcov.mf,
-		fr: kcov.mappable.FileRange(),
+		alloc: kcov.mappable.AllocatedRange(),
 	}
 
 	// Read in the PC count.
@@ -274,13 +273,9 @@ func (kcov *Kcov) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) erro
 
 	if kcov.mappable == nil {
 		// Set up the kcov area.
-		opts := pgalloc.AllocOpts{
+		allocOpts := pgalloc.AllocOpts{
 			Kind:    usage.Anonymous,
 			MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx),
-		}
-		fr, err := kcov.mf.Allocate(kcov.size*8, opts)
-		if err != nil {
-			return err
 		}
 
 		// Get the thread id for the mmap name.
@@ -290,7 +285,11 @@ func (kcov *Kcov) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) erro
 		}
 		// For convenience, a special mappable is used here. Note that these mappings
 		// will look different under /proc/[pid]/maps than they do on Linux.
-		kcov.mappable = mm.NewSpecialMappable(fmt.Sprintf("[kcov:%d]", t.ThreadID()), kcov.mf, fr)
+		var err error
+		kcov.mappable, err = mm.NewSpecialMappable(fmt.Sprintf("[kcov:%d]", t.ThreadID()), kcov.mf, kcov.size*8, allocOpts)
+		if err != nil {
+			return err
+		}
 	}
 	kcov.mappable.IncRef()
 	opts.Mappable = kcov.mappable
@@ -300,9 +299,8 @@ func (kcov *Kcov) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) erro
 
 // kcovReadWriter implements safemem.Reader and safemem.Writer.
 type kcovReadWriter struct {
-	off uint64
-	mf  *pgalloc.MemoryFile
-	fr  memmap.FileRange
+	off   uint64
+	alloc *pgalloc.MemoryFileAllocatedRange
 }
 
 // ReadToBlocks implements safemem.Reader.ReadToBlocks.
@@ -311,25 +309,19 @@ func (rw *kcovReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 		return 0, nil
 	}
 
+	fr := rw.alloc.FileRange()
 	// Limit the read to the kcov range and check for overflow.
-	if rw.fr.Length() <= rw.off {
+	if fr.Length() <= rw.off {
 		return 0, io.EOF
 	}
-	start := rw.fr.Start + rw.off
-	end := rw.fr.Start + rw.fr.Length()
-	if rend := start + dsts.NumBytes(); rend < end {
-		end = rend
-	}
-
-	// Get internal mappings.
-	bs, err := rw.mf.MapInternal(memmap.FileRange{start, end}, hostarch.Read)
-	if err != nil {
-		return 0, err
-	}
-
-	// Copy from internal mappings.
-	n, err := safemem.CopySeq(dsts, bs)
-	rw.off += n
+	var n uint64
+	err := rw.alloc.WithInternalMappings(hostarch.Read, func(bs safemem.BlockSeq) error {
+		bs = bs.DropFirst64(rw.off)
+		var cerr error
+		n, cerr = safemem.CopySeq(dsts, bs)
+		rw.off += n
+		return cerr
+	})
 	return n, err
 }
 
@@ -339,25 +331,19 @@ func (rw *kcovReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error)
 		return 0, nil
 	}
 
+	fr := rw.alloc.FileRange()
 	// Limit the write to the kcov area and check for overflow.
-	if rw.fr.Length() <= rw.off {
+	if fr.Length() <= rw.off {
 		return 0, io.EOF
 	}
-	start := rw.fr.Start + rw.off
-	end := rw.fr.Start + rw.fr.Length()
-	if wend := start + srcs.NumBytes(); wend < end {
-		end = wend
-	}
-
-	// Get internal mapping.
-	bs, err := rw.mf.MapInternal(memmap.FileRange{start, end}, hostarch.Write)
-	if err != nil {
-		return 0, err
-	}
-
-	// Copy to internal mapping.
-	n, err := safemem.CopySeq(bs, srcs)
-	rw.off += n
+	var n uint64
+	err := rw.alloc.WithInternalMappings(hostarch.ReadWrite, func(bs safemem.BlockSeq) error {
+		bs = bs.DropFirst64(rw.off)
+		var cerr error
+		n, cerr = safemem.CopySeq(bs, srcs)
+		rw.off += n
+		return cerr
+	})
 	return n, err
 }
 

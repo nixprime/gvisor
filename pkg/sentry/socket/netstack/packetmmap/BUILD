@@ -9,7 +9,6 @@ go_library(
     name = "packetmmap",
     srcs = [
         "endpoint.go",
-        "endpoint_state.go",
         "ring_buffer.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/socket/netstack/packetmmap",

@@ -309,14 +309,14 @@ func (mm *MemoryManager) LoadUint32(ctx context.Context, addr hostarch.Addr, opt
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.AddrRange, at hostarch.AccessType, ignorePermissions bool, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+func (mm *MemoryManager) withInternalMappings(ctx context.Context, origAR hostarch.AddrRange, at hostarch.AccessType, ignorePermissions bool, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
 	// If pmas are already available, we can do IO without touching mm.vmas or
 	// mm.mappingMu.
 	mm.activeMu.RLock()
-	if pseg := mm.existingPMAsLocked(ar, at, ignorePermissions, true /* needInternalMappings */); pseg.Ok() {
+	if pseg := mm.existingPMAsLocked(origAR, at, ignorePermissions, true /* needInternalMappings */); pseg.Ok() {
 		// On failure, fall back to the slow path, which handles partial
 		// success.
-		if ims, err := mm.internalMappingsLocked(pseg, ar); err == nil {
+		if ims, err := mm.internalMappingsLocked(pseg, origAR, at); err == nil {
 			defer mm.activeMu.RUnlock()
 			n, err := f(ims)
 			// Do not convert errors returned by f to EFAULT.
@@ -325,6 +325,8 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	}
 	mm.activeMu.RUnlock()
 
+retry:
+	ar := origAR
 	// Ensure that we have usable vmas.
 	mm.mappingMu.RLock()
 	vseg, vend, verr := mm.getVMAsLocked(ctx, ar, at, ignorePermissions)
@@ -348,6 +350,16 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 		ar.End = pendaddr
 	}
 	imbs, t, imerr := mm.getIOMappingsLocked(pseg, ar, at)
+	if mwErr, ok := imerr.(makeWritableError); ok {
+		if t != nil {
+			putIOBufTracker(t)
+		}
+		mm.activeMu.Unlock()
+		if err := mwErr.file.MakeFileMappingsWritable(mwErr.required, mwErr.optional); err != nil {
+			return 0, translateIOError(ctx, err)
+		}
+		goto retry
+	}
 	mm.activeMu.DowngradeLock()
 	defer mm.activeMu.RUnlock()
 	if imlen := imbs.NumBytes(); imlen < uint64(ar.Length()) {
@@ -402,7 +414,7 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	if mm.existingVecPMAsLocked(ars, at, ignorePermissions, true /* needInternalMappings */) {
 		// On failure, fall back to the slow path, which handles partial
 		// success.
-		if ims, err := mm.vecInternalMappingsLocked(ars); err == nil {
+		if ims, err := mm.vecInternalMappingsLocked(ars, at); err == nil {
 			defer mm.activeMu.RUnlock()
 			n, err := f(ims)
 			// Do not convert errors returned by f to EFAULT.
@@ -411,6 +423,7 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	}
 	mm.activeMu.RUnlock()
 
+retry:
 	// Ensure that we have usable vmas.
 	mm.mappingMu.RLock()
 	vars, verr := mm.getVecVMAsLocked(ctx, ars, at, ignorePermissions)
@@ -428,6 +441,16 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 		return 0, translateIOError(ctx, perr)
 	}
 	imbs, t, imerr := mm.getVecIOMappingsLocked(pars, at)
+	if mwErr, ok := imerr.(makeWritableError); ok {
+		if t != nil {
+			putIOBufTracker(t)
+		}
+		mm.activeMu.Unlock()
+		if err := mwErr.file.MakeFileMappingsWritable(mwErr.required, mwErr.optional); err != nil {
+			return 0, translateIOError(ctx, err)
+		}
+		goto retry
+	}
 	mm.activeMu.DowngradeLock()
 	defer mm.activeMu.RUnlock()
 	if imbs.NumBytes() == 0 {
@@ -484,12 +507,12 @@ func (mm *MemoryManager) getIOMappingsLocked(pseg pmaIterator, ar hostarch.AddrR
 	if ar.End <= pseg.End() {
 		// Since only one pma is involved, we can return its internal mappings
 		// directly, avoiding a slice allocation.
-		ims, err := pseg.getInternalMappingsLocked(ar)
+		ims, err := pseg.getInternalMappingsLocked(ar, at)
 		if err != nil {
 			if _, ok := err.(memmap.BufferedIOFallbackErr); ok {
 				goto slowPath
 			}
-			return safemem.BlockSeq{}, nil, err
+			return ims, nil, err
 		}
 		return ims, nil, nil
 	}
@@ -568,15 +591,15 @@ func (mm *MemoryManager) getVecIOMappingsLocked(ars hostarch.AddrRangeSeq, at ho
 func (mm *MemoryManager) getIOMappingsTrackedLocked(pseg pmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, ims []safemem.Block, t *ioBufTracker, unbufBytes uint64) ([]safemem.Block, *ioBufTracker, uint64, error) {
 	for {
 		pmaAR := ar.Intersect(pseg.Range())
-		if pims, err := pseg.getInternalMappingsLocked(pmaAR); err == nil {
-			// Append the internal mappings that correspond to pmaAR to ims.
-			for ; !pims.IsEmpty(); pims = pims.Tail() {
-				ims = append(ims, pims.Head())
+		pims, err := pseg.getInternalMappingsLocked(pmaAR, at)
+		for ; !pims.IsEmpty(); pims = pims.Tail() {
+			ims = append(ims, pims.Head())
+			unbufBytes += uint64(pims.Head().Len())
+		}
+		if err != nil {
+			if _, ok := err.(memmap.BufferedIOFallbackErr); !ok {
+				return ims, t, unbufBytes, err
 			}
-			unbufBytes += uint64(pmaAR.Length())
-		} else if _, ok := err.(memmap.BufferedIOFallbackErr); !ok {
-			return ims, t, unbufBytes, err
-		} else {
 			// Fall back to buffered I/O as instructed.
 			if t == nil {
 				t = getIOBufTracker(at.Write)

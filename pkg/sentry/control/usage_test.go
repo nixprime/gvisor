@@ -33,11 +33,11 @@ func TestUsageCollect(t *testing.T) {
 	k.TestOnlySetGlobalInit(nil)
 
 	mf := k.MemoryFile()
-	fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Mode: pgalloc.AllocateAndCommit})
-	if err != nil {
-		t.Fatalf("MemoryFile.Allocate failed: %v", err)
+	var alloc pgalloc.MemoryFileAllocatedRange
+	if err := alloc.Allocate(mf, uint64(hostarch.PageSize), pgalloc.AllocOpts{Mode: pgalloc.AllocateAndCommit}); err != nil {
+		t.Fatalf("MemoryFileAllocatedRange.Allocate failed: %v", err)
 	}
-	defer mf.DecRef(fr)
+	defer alloc.Destroy()
 
 	u := &Usage{Kernel: k}
 

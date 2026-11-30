@@ -63,8 +63,8 @@ type fsckptRegularFile struct {
 	data []fsckptRegularFileSegment
 }
 
-// fsckptRegularFileSegment is equivalent to fsutil.FileRangeFlatSegment, but
-// is marshalable.
+// fsckptRegularFileSegment is equivalent to a MappableRange-to-FileOffset
+// segment, but is marshalable.
 //
 // +marshal slice:CheckpointRegularFileSegmentSlice
 type fsckptRegularFileSegment struct {
@@ -85,7 +85,7 @@ func (cb *fsckptTarWriterCallbacks) checkpointRegularFile(rf *regularFile) *fsck
 			crf.data = append(crf.data, fsckptRegularFileSegment{
 				Start: seg.Start(),
 				End:   seg.End(),
-				Value: seg.Value(),
+				Value: seg.ValuePtr().Offset,
 			})
 		}
 		cb.regularFiles[rf] = crf
@@ -151,7 +151,7 @@ func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *ta
 	rf.size.Store(size)
 	gap := rf.data.FirstGap()
 	for _, seg := range segs {
-		gap = rf.data.Insert(gap, memmap.MappableRange{seg.Start, seg.End}, seg.Value).NextGap()
+		gap = rf.data.InsertFileRange(gap, memmap.MappableRange{seg.Start, seg.End}, seg.Value).NextGap()
 	}
 	return nil
 }

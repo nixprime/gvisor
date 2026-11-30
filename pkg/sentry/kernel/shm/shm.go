@@ -34,7 +34,6 @@
 package shm
 
 import (
-	goContext "context"
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -216,25 +215,22 @@ func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, cre
 	}
 
 	effectiveSize := uint64(hostarch.Addr(size).MustRoundUp())
-	fr, err := mf.Allocate(effectiveSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
-	if err != nil {
-		return nil, err
-	}
-
 	shm := &Shm{
-		mf:            mf,
 		registry:      r,
 		devID:         devID,
 		size:          size,
 		effectiveSize: effectiveSize,
 		obj:           ipc.NewObject(r.reg.UserNS, ipc.Key(key), creator, creator, mode),
-		fr:            fr,
 		creatorPID:    pid,
 		changeTime:    ktime.NowFromContext(ctx),
+	}
+	if err := shm.alloc.Allocate(mf, effectiveSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)}); err != nil {
+		return nil, err
 	}
 	shm.InitRefs()
 
 	if err := r.reg.Register(shm); err != nil {
+		shm.alloc.Destroy()
 		return nil, err
 	}
 	r.totalPages += effectiveSize >> hostarch.PageShift
@@ -345,10 +341,6 @@ type Shm struct {
 	// via MappingIdentity.
 	ShmRefs
 
-	// mf is initialized during construction or afterLoad, then immutable while
-	// the segment is in use.
-	mf *pgalloc.MemoryFile `state:"nosave"`
-
 	// registry points to the shm registry containing this segment. Immutable.
 	registry *Registry
 
@@ -365,8 +357,8 @@ type Shm struct {
 	// Invariant: effectiveSize must be a multiple of hostarch.PageSize.
 	effectiveSize uint64
 
-	// fr is the range in mf that backs the contents of this segment. Immutable.
-	fr memmap.FileRange
+	// alloc owns the MemoryFile range backing the contents of this segment.
+	alloc pgalloc.MemoryFileAllocatedRange
 
 	// mu protects mutable state below, including the mutable fields of obj.
 	mu sync.Mutex `state:"nosave"`
@@ -408,11 +400,6 @@ type Shm struct {
 	//
 	// +checklocks:mu
 	pendingDestruction bool
-}
-
-// afterLoad is invoked by stateify.
-func (s *Shm) afterLoad(ctx goContext.Context) {
-	s.mf = pgalloc.MemoryFileFromContext(ctx)
 }
 
 // ID returns object's ID.
@@ -480,7 +467,7 @@ func (s *Shm) InodeID() uint64 {
 // +checklocksexclude:s.registry.reg.Mu
 func (s *Shm) DecRef(ctx context.Context) {
 	s.ShmRefs.DecRef(func() {
-		s.mf.DecRef(s.fr)
+		s.alloc.Destroy()
 		s.registry.remove(s)
 	})
 }
@@ -538,19 +525,20 @@ func (*Shm) CopyMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange
 
 // Translate implements memmap.Mappable.Translate.
 func (s *Shm) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	fr := s.alloc.FileRange()
 	var err error
-	if required.End > s.fr.Length() {
-		if required.Start >= s.fr.Length() {
+	if required.End > fr.Length() {
+		if required.Start >= fr.Length() {
 			return nil, &memmap.BusError{linuxerr.EFAULT}
 		}
 		err = &memmap.BusError{linuxerr.EFAULT}
 	}
-	if source := optional.Intersect(memmap.MappableRange{0, s.fr.Length()}); source.Length() != 0 {
+	if source := optional.Intersect(memmap.MappableRange{0, fr.Length()}); source.Length() != 0 {
 		return []memmap.Translation{
 			{
 				Source: source,
-				File:   s.mf,
-				Offset: s.fr.Start + source.Start,
+				File:   s.alloc.MemoryFile(),
+				Offset: fr.Start + source.Start,
 				Perms:  hostarch.AnyAccess,
 			},
 		}, err

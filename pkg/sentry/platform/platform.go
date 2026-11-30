@@ -47,14 +47,6 @@ type Platform interface {
 	// is supported.
 	HaveGlobalMemoryBarrier() bool
 
-	// MapUnit returns the alignment used for optional mappings into this
-	// platform's AddressSpaces. Higher values indicate lower per-page costs
-	// for AddressSpace.MapFile. As a special case, a MapUnit of 0 indicates
-	// that the cost of AddressSpace.MapFile is effectively independent of the
-	// number of pages mapped. If MapUnit is non-zero, it must be a power-of-2
-	// multiple of hostarch.PageSize.
-	MapUnit() uint64
-
 	// MinUserAddress returns the minimum mappable address on this
 	// platform.
 	MinUserAddress() hostarch.Addr
@@ -366,20 +358,27 @@ const SignalInterrupt = linux.SIGCHLD
 // AddressSpace represents a virtual address space in which a Context can
 // execute.
 type AddressSpace interface {
-	// MapFile creates a shared mapping of offsets fr from f at address addr.
-	// Any existing overlapping mappings are silently replaced.
+	// MapFile maps at least the range of offsets in f specified by required,
+	// and at most the range of offsets specified by optional, into the address
+	// space. addr is the address corresponding to optional.Start.
+	//
+	// The mapping must be coherent with sentry mappings and reads/writes on
+	// the same file bytes. Any existing overlapping mappings are silently
+	// replaced.
 	//
 	// If precommit is true, the platform should eagerly commit resources (e.g.
 	// physical memory) to the mapping. The precommit flag is advisory and
 	// implementations may choose to ignore it.
 	//
 	// Preconditions:
-	//	* addr and fr must be page-aligned.
-	//	* fr.Length() > 0.
+	//	* required.Length() > 0.
+	//	* optional.IsSupersetOf(required).
+	//	* addr, required, and optional must be page-aligned.
 	//	* at.Any() == true.
-	//	* At least one reference must be held on all pages in fr, and must
-	//		continue to be held as long as pages are mapped.
-	MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error
+	//	* A File mapping or pin must be registered for all pages in optional,
+	//		and must continue to be registered as long as pages are mapped in
+	//		the AddressSpace.
+	MapFile(addr hostarch.Addr, f memmap.File, required, optional memmap.FileRange, at hostarch.AccessType, precommit bool) error
 
 	// Unmap unmaps the given range.
 	//

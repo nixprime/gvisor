@@ -103,20 +103,22 @@ func newSystrapTest(t *testing.T) (*Systrap, platform.AddressSpace, *platformCon
 	if err != nil {
 		t.Fatalf("failed to create address space: %v", err)
 	}
-	t.Cleanup(as.Release)
-
-	fr, err := s.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
-	if err != nil {
+	var codeAlloc pgalloc.MemoryFileAllocatedRange
+	if err := codeAlloc.Allocate(s.memoryFile, uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System}); err != nil {
+		as.Release()
 		t.Fatalf("failed to allocate user code page: %v", err)
 	}
-	bs, err := s.memoryFile.MapInternal(fr, hostarch.Write)
-	if err != nil {
-		t.Fatalf("failed to map user code page: %v", err)
-	}
-	if _, err := safemem.CopySeq(bs, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(testutil.UserCode))); err != nil {
+	t.Cleanup(codeAlloc.Destroy)
+	t.Cleanup(as.Release)
+
+	if err := codeAlloc.WithInternalMappings(hostarch.Write, func(bs safemem.BlockSeq) error {
+		_, err := safemem.CopySeq(bs, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(testutil.UserCode)))
+		return err
+	}); err != nil {
 		t.Fatalf("failed to write user code: %v", err)
 	}
-	if err := as.MapFile(userCodeAddr, s.memoryFile, fr, hostarch.AccessType{Read: true, Execute: true}, false); err != nil {
+	fr := codeAlloc.FileRange()
+	if err := as.MapFile(userCodeAddr, s.memoryFile, fr, fr, hostarch.AccessType{Read: true, Execute: true}, false); err != nil {
 		t.Fatalf("failed to map user code into the stub address space: %v", err)
 	}
 

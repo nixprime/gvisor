@@ -16,6 +16,7 @@ package fsutil
 
 import (
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
@@ -54,12 +55,23 @@ func (f *MmapNoInternalFile) Close() error {
 	return err
 }
 
-// DataFD implements memmap.File.DataFD.
-func (f *MmapNoInternalFile) DataFD(fr memmap.FileRange) (int, error) {
-	return f.fd, nil
+// DataFDs implements memmap.File.DataFDs.
+func (f *MmapNoInternalFile) DataFDs(required, optional memmap.FileRange, at hostarch.AccessType) (memmap.FDRangeSeq, error) {
+	if f.fd < 0 {
+		return memmap.FDRangeSeq{}, unix.EBADF
+	}
+	return memmap.FDRangeSeqOf(memmap.FDRange{
+		FD:        f.fd,
+		FileRange: optional,
+	}), nil
 }
 
-// FD implements memmap.File.FD.
+// FD implements MmapFile.FD.
 func (f *MmapNoInternalFile) FD() int {
 	return f.fd
+}
+
+// FDs implements memmap.File.FDs.
+func (f *MmapNoInternalFile) FDs() []int {
+	return []int{f.fd}
 }

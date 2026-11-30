@@ -79,8 +79,8 @@ type Mappable interface {
 	// Translations are valid until invalidated by a callback to
 	// MappingSpace.InvalidateTranslations or until the caller removes its
 	// mapping of the translated range. Mappable implementations must ensure
-	// that IncRef may be called on all pages in a File that may be the result
-	// of a valid Translation.
+	// that AddFileMapping and PinPages may be called on all pages in a File
+	// that may be the result of a valid Translation.
 	//
 	// Preconditions:
 	//	* required.Length() > 0.
@@ -465,42 +465,92 @@ const (
 	PlatformEffectCommit
 )
 
-// File represents a host file that may be mapped into an platform.AddressSpace.
+// File represents a host file that may be mapped into a platform.AddressSpace.
 type File interface {
-	// All pages in a File are reference-counted.
-
-	// IncRef increments the reference count on all pages in fr and
-	// associates each page with a memCgID (memory cgroup id) to which it
-	// belongs. memCgID will not be changed if the page already exists.
+	// AddFileMapping notifies the File of a mapping from offsets mr in fms to
+	// offsets [offset, offset+mr.Length()) in this File. at is the maximum set
+	// of permissions that may be passed to a call to DataFDs or MapInternal
+	// that depends on this mapping.
+	//
+	// (fms, mr) may be simultaneously mapped to multiple ranges in the same
+	// File, as long as no mapped FileRanges overlap.
+	//
+	// If readOnly is true, the mapping is initially read-only in the sense of
+	// FileMappingSpace.BeginFileMappingReadOnly. Note that readOnly can be true
+	// even if at.Write is true.
 	//
 	// Preconditions:
-	//	* fr.Start and fr.End must be page-aligned.
-	//	* fr.Length() > 0.
-	//	* At least one reference must be held on all pages in fr. (The File
-	//		interface does not provide a way to acquire an initial reference;
-	//		implementers may define mechanisms for doing so.)
-	IncRef(fr FileRange, memCgID uint32)
+	//	* mr and offset must be page-aligned.
+	//	* mr.Length() > 0.
+	//	* All pages in [offset, offset+mr.Length()) must have at least one
+	//		existing mapping or pin. (The File interface does not provide a way
+	//		to acquire an initial mapping or pin; implementers may define
+	//		mechanisms for doing so.)
+	AddFileMapping(fms FileMappingSpace, mr Uint64Range, offset uint64, at hostarch.AccessType, memCgID uint32) (readOnly bool)
 
-	// DecRef decrements the reference count on all pages in fr.
+	// RemoveFileMapping notifies the File of the removal of a mapping from
+	// offsets mr in fms to offsets [offset, offset+mr.Length()) in this File.
+	//
+	// Preconditions: As for AddFileMapping.
+	RemoveFileMapping(fms FileMappingSpace, mr Uint64Range, offset uint64)
+
+	// PinPages notifies the File that it cannot call
+	// FileMappingSpace.BeginFileMappingReadOnly on pages in fr. PinPages may be
+	// called multiple times for the same page, requiring an equal number of
+	// calls to UnpinPages to undo.
 	//
 	// Preconditions:
-	//	* fr.Start and fr.End must be page-aligned.
+	//	* fr must be page-aligned.
 	//	* fr.Length() > 0.
-	//	* At least one reference must be held on all pages in fr.
-	DecRef(fr FileRange)
+	//	* All pages in fr must have at least one existing mapping or pin. (The
+	//		File interface does not provide a way to acquire an initial mapping
+	//		or pin; implementers may define mechanisms for doing so.)
+	PinPages(fr FileRange, memCgID uint32) error
 
-	// MapInternal returns a mapping of the given file offsets in the invoking
-	// process' address space for reading and writing.
+	// UnpinPages undoes the effect of a previous call to PinPages.
 	//
-	// Note that fr.Start and fr.End need not be page-aligned.
+	// Preconditions: As for PinPages.
+	UnpinPages(fr FileRange)
+
+	// MakeFileMappingsWritable causes the File to call
+	// FileMappingSpace.EndFileMappingReadOnly for all mappings of at least the
+	// range of offsets in the File specified by required, and at most the range
+	// of offsets specified by optional.
+	//
+	// Due to lock ordering constraints, MakeFileMappingsWritable may be called
+	// on pages for which the caller has neither a mapping nor a pin;
+	// implementations must silently no-op this case.
 	//
 	// Preconditions:
-	//	* fr.Length() > 0.
-	//	* At least one reference must be held on all pages in fr.
+	//	* required.Length() > 0.
+	//	* optional.IsSupersetOf(required).
+	//	* required and optional must be page-aligned.
+	//	* The caller must not hold mm.MemoryManager.activeMu or any subsequent
+	//		locks in the lock order.
+	//	* A previous call to PinPages, DataFDs, or MapInternal returned a
+	//		CallMakeFileMappingsWritableError.
+	MakeFileMappingsWritable(required, optional FileRange) error
+
+	// MapInternal returns a mapping of at least the range of offsets in the
+	// File specified by required, and at most the range of offsets specified by
+	// optional, in the caller's address space. If !bs.IsEmpty(), it is a
+	// mapping of offsets [start, start+bs.NumBytes()).
 	//
-	// Postconditions: The returned mapping is valid as long as at least one
-	// reference is held on the mapped pages.
-	MapInternal(fr FileRange, at hostarch.AccessType) (safemem.BlockSeq, error)
+	// Note that neither required nor optional need be page-aligned.
+	//
+	// Preconditions:
+	//	* required.Length() > 0.
+	//	* optional.IsSupersetOf(required).
+	//
+	// Postconditions:
+	//	* If !bs.IsEmpty(), start <= required.Start < start+bs.NumBytes(), i.e.
+	//		bs spans at least one required byte.
+	//	* err is non-nil iff [start, start+bs.NumBytes()) is not a superset of
+	//		required (i.e. bs does not span all of required).
+	//	* The returned mapping is valid until either all File mappings and pins
+	//		on the given pages are dropped, or
+	//		FileMappingSpace.EndFileMappingReadOnly is called on a mapped page.
+	MapInternal(required, optional FileRange, at hostarch.AccessType) (start uint64, bs safemem.BlockSeq, err error)
 
 	// MemoryType returns the memory type that must be used by page table
 	// entries mapping memory returned by MapInternal. Most implementations of
@@ -521,7 +571,7 @@ type File interface {
 	//
 	// Preconditions:
 	//	* MapInternal() returned a BufferedIOFallbackErr.
-	//	* At least one reference must be held on all read pages.
+	//	* At least one mapping or pin must be held on all read pages.
 	BufferReadAt(off uint64, dst []byte) (uint64, error)
 
 	// BufferWriteAt writes len(src) bytes src to the file, starting at file
@@ -534,30 +584,134 @@ type File interface {
 	//
 	// Preconditions:
 	//	* MapInternal() returned a BufferedIOFallbackErr.
-	//	* At least one reference must be held on all written pages.
+	//	* At least one mapping or pin must be held on all written pages.
 	BufferWriteAt(off uint64, src []byte) (uint64, error)
 
-	// DataFD blocks until offsets fr in the file contain valid data, then
-	// returns the file descriptor represented by the File.
-	//
-	// Note that fr.Start and fr.End need not be page-aligned.
+	// DataFDs blocks until at least the range of offsets in the File specified
+	// by required, and at most the range of offsets specified by optional,
+	// contain valid data, then returns file descriptors and ranges containing
+	// valid data.
 	//
 	// Preconditions:
-	//	* fr.Length() > 0.
-	//	* At least one reference must be held on all pages in fr.
-	DataFD(fr FileRange) (int, error)
+	//	* required.Length() > 0.
+	//	* optional.IsSupersetOf(required).
+	//	* required and optional must be page-aligned.
+	//
+	// Postconditions: See CheckDataFDsResult.
+	DataFDs(required, optional FileRange, at hostarch.AccessType) (FDRangeSeq, error)
 
-	// FD returns the file descriptor represented by the File. The returned
-	// file descriptor should not be used to implement
+	// FDs returns all file descriptors represented by the File. The returned
+	// file descriptors should not be used to implement
 	// platform.AddressSpace.MapFile, since the contents of the File may not be
-	// valid; use DataFD instead.
+	// valid; use DataFDs instead.
 	//
 	// Preconditions:
-	//	* Either at least one reference must be held on at least one page in
-	//	the File, or the caller must ensure that the file descriptor remains
-	//	valid during and after the call to FD based on knowledge of the File
-	//	implementation.
-	FD() int
+	//	* Either at least one mapping or pin must be held on at least one page
+	//		in the File, or the caller must ensure that the file descriptors
+	//		remain valid during and after the call to FDs based on knowledge of
+	//		the File implementation.
+	FDs() []int
+}
+
+// FileMappingSpace represents non-overlapping mappings from Uint64Ranges to
+// ranges in Files.
+type FileMappingSpace interface {
+	// BeginFileMappingReadOnly informs the FileMappingSpace that the mapping
+	// at mr established by a previous call to File.AddFileMapping is becoming
+	// read-only. If BeginFileMappingReadOnly returns nil, the FileMappingSpace
+	// guarantees that no concurrent or future thread will attempt to write to
+	// fr in f via its mappings until a following call to
+	// EndFileMappingReadOnly. BeginFileMappingReadOnly only returns a non-nil
+	// error if it is unable to guarantee this property. EndFileMappingReadOnly
+	// additionally indicates that values returned by previous calls to
+	// f.MapInternal for pages in fr are no longer valid.
+	//
+	// Begin/EndFileMappingReadOnly must not take any locks preceding
+	// mm.MemoryManager.activeMu in the lock order.
+	//
+	// Due to lock ordering constraints, Begin/EndFileMappingReadOnly may be
+	// called for file mappings that no longer exist; implementations must
+	// check that mr still corresponds to a mapping of fr in f.
+	BeginFileMappingReadOnly(mr Uint64Range, f File, fr FileRange) error
+	EndFileMappingReadOnly(mr Uint64Range, f File, fr FileRange)
+}
+
+// CallMakeFileMappingsWritableError is returned (by value) by File.PinPages,
+// File.DataFDs, or File.MapInternal when the caller must release locks and
+// call File.MakeFileMappingsWritable before retrying.
+type CallMakeFileMappingsWritableError struct{}
+
+// Error implements error.Error.
+func (CallMakeFileMappingsWritableError) Error() string {
+	return "caller must release locks and call memmap.File.MakeFileMappingsWritable"
+}
+
+// CheckDataFDsResult returns an error if (fdrs, ferr) does not satisfy all
+// postconditions for File.DataFDs(required, optional, at).
+//
+// Preconditions: Same as File.DataFDs.
+func CheckDataFDsResult(required, optional FileRange, fdrs FDRangeSeq, ferr error) error {
+	// Verify that the inputs to File.DataFDs were valid.
+	if !required.WellFormed() || required.Length() == 0 {
+		panic(fmt.Sprintf("invalid required range: %v", required))
+	}
+	if !hostarch.Addr(required.Start).IsPageAligned() || !hostarch.Addr(required.End).IsPageAligned() {
+		panic(fmt.Sprintf("unaligned required range: %v", required))
+	}
+	if !optional.IsSupersetOf(required) {
+		panic(fmt.Sprintf("optional range %v is not a superset of required range %v", optional, required))
+	}
+	if !hostarch.Addr(optional.Start).IsPageAligned() || !hostarch.Addr(optional.End).IsPageAligned() {
+		panic(fmt.Sprintf("unaligned optional range: %v", optional))
+	}
+
+	// The first FDRange must include required.Start.
+	if !fdrs.IsEmpty() && !fdrs.Head().Contains(required.Start) {
+		return fmt.Errorf("first FDRange %+v does not cover start of required range %v", fdrs.Head(), required)
+	}
+	var prev FDRange
+	havePrev := false
+	for rem := fdrs; !rem.IsEmpty(); rem = rem.Tail() {
+		fdr := rem.Head()
+		if !fdr.WellFormed() || fdr.Length() == 0 {
+			return fmt.Errorf("FDRange %+v has invalid FileRange", fdr)
+		}
+		if !hostarch.Addr(fdr.Start).IsPageAligned() || !hostarch.Addr(fdr.End).IsPageAligned() {
+			return fmt.Errorf("FDRange %+v has unaligned FileRange", fdr)
+		}
+		if fdr.FD < 0 {
+			return fmt.Errorf("FDRange %+v has invalid FD", fdr)
+		}
+		// FDRanges must be contiguous and in increasing order of FileRange.
+		if havePrev && prev.End != fdr.Start {
+			return fmt.Errorf("FDRange %+v and FDRange %+v are not contiguous", prev, fdr)
+		}
+		// At least part of each FDRange must be required.
+		if fdr.Intersect(required).Length() == 0 {
+			return fmt.Errorf("FDRange %+v lies entirely outside required range %v", fdr, required)
+		}
+		// FDRanges must be constrained to the optional range.
+		if !optional.IsSupersetOf(fdr.FileRange) {
+			return fmt.Errorf("FDRange %+v lies outside optional range %v", fdr, optional)
+		}
+		prev = fdr
+		havePrev = true
+	}
+	// DataFDs must return a non-nil error iff the set of FDRanges does not
+	// cover the entire required range.
+	if ferr == nil {
+		if !havePrev {
+			return fmt.Errorf("no FDRanges and no error")
+		}
+		if !prev.Contains(required.End - 1) {
+			return fmt.Errorf("last FDRange %+v does not reach end of required range %v, but DataFDs returned no error", prev, required)
+		}
+	} else {
+		if havePrev && prev.Contains(required.End-1) {
+			return fmt.Errorf("fd ranges %v cover entire required range %v, but DataFDs returned error %v", fdrs, required, ferr)
+		}
+	}
+	return nil
 }
 
 // DefaultMemoryType implements File.MemoryType() for implementations of File
@@ -604,7 +758,7 @@ type NoMapInternal struct {
 }
 
 // MapInternal implements File.MapInternal.
-func (NoMapInternal) MapInternal(fr FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+func (NoMapInternal) MapInternal(required, optional FileRange, at hostarch.AccessType) (uint64, safemem.BlockSeq, error) {
 	// There is no equivalent to this situation in Linux, and hence no clear
 	// errno to return. We choose ENODEV since mmap() returns this in a
 	// somewhat similar case (mmap() called on a non-mmappable file), and
@@ -612,7 +766,7 @@ func (NoMapInternal) MapInternal(fr FileRange, at hostarch.AccessType) (safemem.
 	// somewhat more distinctive if it results in an application-reported
 	// error.
 	log.Traceback("no memmap.File.MapInternal implementation available, returning ENODEV")
-	return safemem.BlockSeq{}, linuxerr.ENODEV
+	return 0, safemem.BlockSeq{}, linuxerr.ENODEV
 }
 
 // MemoryType implements File.MemoryType.
@@ -667,6 +821,15 @@ func (MappableNoHugepages) MayUseHugepages() bool {
 // String implements fmt.Stringer.String.
 func (fr FileRange) String() string {
 	return fmt.Sprintf("[%#x, %#x)", fr.Start, fr.End)
+}
+
+// Uint64Range represents a range of uint64 offsets.
+//
+// type Uint64Range <generated using go_generics>
+
+// String implements fmt.Stringer.String.
+func (ur Uint64Range) String() string {
+	return fmt.Sprintf("[%#x, %#x)", ur.Start, ur.End)
 }
 
 // FDRange couples a file descriptor with a FileRange.

@@ -1039,7 +1039,7 @@ type inode struct {
 	// maps offsets into the cached file to offsets into
 	// filesystem.mfp.MemoryFile() that store the file's data. cache is
 	// protected by dataMu.
-	cache fsutil.FileRangeSet
+	cache fsutil.SparseFileBackedMappable
 
 	// If this inode represents a regular file that is client-cached, dirty
 	// tracks dirty segments in cache. dirty is protected by dataMu.
@@ -1116,6 +1116,7 @@ type inode struct {
 
 func (i *inode) init(impl any) {
 	i.refs.InitRefs()
+	i.cache.Init(&i.dataMu)
 	i.mmapFile.SetFD(-1)
 	// Nested impl-inheritance pattern. In memory it looks like:
 	// [[ inode ] inodeImpl ]

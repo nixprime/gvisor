@@ -51,8 +51,6 @@ type FileDescription struct {
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
 
-	mf *pgalloc.MemoryFile `state:"nosave"`
-
 	rbmf  ringsBufferFile
 	sqemf sqEntriesFile
 
@@ -68,10 +66,6 @@ type FileDescription struct {
 	ioRingsBuf sharedBuffer `state:"nosave"`
 	sqesBuf    sharedBuffer `state:"nosave"`
 	cqesBuf    sharedBuffer `state:"nosave"`
-
-	// remap indicates whether the shared buffers need to be remapped
-	// due to a S/R. Protected by ProcessSubmissions critical section.
-	remap bool
 }
 
 var _ vfs.FileDescriptionImpl = (*FileDescription)(nil)
@@ -124,30 +118,22 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 		numSqEntries*uint32((*linux.IORingIndex)(nil).SizeBytes()))
 	ringsBufferSize = uint64(hostarch.Addr(ringsBufferSize).MustRoundUp())
 
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
-	rbfr, err := mf.Allocate(ringsBufferSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID})
-	if err != nil {
-		return nil, linuxerr.ENOMEM
-	}
-
 	// Allocate enough space to store the given number of submission queue entries.
 	sqEntriesSize := uint64(numSqEntries * uint32((*linux.IOUringSqe)(nil).SizeBytes()))
 	sqEntriesSize = uint64(hostarch.Addr(sqEntriesSize).MustRoundUp())
-	sqefr, err := mf.Allocate(sqEntriesSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID})
-	if err != nil {
-		return nil, linuxerr.ENOMEM
-	}
 
 	iouringfd := &FileDescription{
-		mf: mf,
-		rbmf: ringsBufferFile{
-			fr: rbfr,
-		},
-		sqemf: sqEntriesFile{
-			fr: sqefr,
-		},
 		// See ProcessSubmissions for why the capacity is 1.
 		runC: make(chan struct{}, 1),
+	}
+
+	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	if err := iouringfd.rbmf.alloc.Allocate(mf, ringsBufferSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID}); err != nil {
+		return nil, linuxerr.ENOMEM
+	}
+	if err := iouringfd.sqemf.alloc.Allocate(mf, sqEntriesSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID}); err != nil {
+		iouringfd.rbmf.alloc.Destroy()
+		return nil, linuxerr.ENOMEM
 	}
 
 	// iouringfd is always set up with read/write mode.
@@ -158,6 +144,8 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 		DenyPWrite:        true,
 		DenySpliceIn:      true,
 	}); err != nil {
+		iouringfd.rbmf.alloc.Destroy()
+		iouringfd.sqemf.alloc.Destroy()
 		return nil, err
 	}
 
@@ -167,6 +155,7 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 	arrayOffset := uint64(hostarch.Addr(ioRingsWithCqesSize))
 	arrayOffset, ok = hostarch.CacheLineRoundUp(arrayOffset)
 	if !ok {
+		iouringfd.vfsfd.DecRef(ctx)
 		return nil, linuxerr.EOVERFLOW
 	}
 
@@ -176,6 +165,7 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 	cqesOffset := uint64(hostarch.Addr((*linux.IORings)(nil).SizeBytes()))
 	cqesOffset, ok = hostarch.CacheLineRoundUp(cqesOffset)
 	if !ok {
+		iouringfd.vfsfd.DecRef(ctx)
 		return nil, linuxerr.EOVERFLOW
 	}
 
@@ -185,11 +175,6 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 	// Set features supported by the current IO_URING implementation.
 	params.Features = linux.IORING_FEAT_SINGLE_MMAP
 
-	// Map all shared buffers.
-	if err := iouringfd.mapSharedBuffers(); err != nil {
-		return nil, err
-	}
-
 	// Initialize IORings struct from params.
 	iouringfd.ioRings.SqRingMask = params.SqEntries - 1
 	iouringfd.ioRings.CqRingMask = params.CqEntries - 1
@@ -197,16 +182,17 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 	iouringfd.ioRings.CqRingEntries = params.CqEntries
 
 	// Write IORings out to shared buffer.
-	view, err := iouringfd.ioRingsBuf.view(iouringfd.ioRings.SizeBytes())
-	if err != nil {
-		return nil, err
-	}
-	iouringfd.ioRings.MarshalUnsafe(view)
-
-	buf := make([]byte, iouringfd.ioRings.SizeBytes())
-	iouringfd.ioRings.MarshalUnsafe(buf)
-
-	if _, err := iouringfd.ioRingsBuf.writeback(iouringfd.ioRings.SizeBytes()); err != nil {
+	if err := iouringfd.rbmf.alloc.WithInternalMappings(hostarch.ReadWrite, func(rb safemem.BlockSeq) error {
+		iouringfd.ioRingsBuf.init(rb)
+		view, err := iouringfd.ioRingsBuf.view(iouringfd.ioRings.SizeBytes())
+		if err != nil {
+			return err
+		}
+		iouringfd.ioRings.MarshalUnsafe(view)
+		_, err = iouringfd.ioRingsBuf.writeback(iouringfd.ioRings.SizeBytes())
+		return err
+	}); err != nil {
+		iouringfd.vfsfd.DecRef(ctx)
 		return nil, err
 	}
 
@@ -215,38 +201,8 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *FileDescription) Release(ctx context.Context) {
-	fd.mf.DecRef(fd.rbmf.fr)
-	fd.mf.DecRef(fd.sqemf.fr)
-}
-
-// mapSharedBuffers caches internal mappings for the ring's shared memory
-// regions.
-func (fd *FileDescription) mapSharedBuffers() error {
-	// Mapping for the IORings header struct.
-	rb, err := fd.mf.MapInternal(fd.rbmf.fr, hostarch.ReadWrite)
-	if err != nil {
-		return err
-	}
-	fd.ioRingsBuf.init(rb)
-
-	// Mapping for the CQEs array. This is contiguous to the header struct.
-	cqesOffset := uint64(fd.ioRings.SizeBytes())
-	cqesOffset, ok := hostarch.CacheLineRoundUp(cqesOffset)
-	if !ok {
-		return linuxerr.EOVERFLOW
-	}
-	cqes := rb.DropFirst(int(cqesOffset))
-	fd.cqesBuf.init(cqes)
-
-	// Mapping for the SQEs array.
-	sqes, err := fd.mf.MapInternal(fd.sqemf.fr, hostarch.ReadWrite)
-	if err != nil {
-		return err
-	}
-	fd.sqesBuf.init(sqes)
-
-	return nil
-
+	fd.rbmf.alloc.Destroy()
+	fd.sqemf.alloc.Destroy()
 }
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
@@ -334,25 +290,17 @@ func (fd *FileDescription) ProcessSubmissions(t *kernel.Task, toSubmit uint32, m
 	// The rest of this function is a critical section with respect to
 	// concurrent callers.
 
-	if fd.remap {
-		fd.mapSharedBuffers()
-		fd.remap = false
-	}
-
-	var err error
 	var sqe linux.IOUringSqe
 
 	sqOff := linux.PreComputedIOSqRingOffsets()
 	cqOff := linux.PreComputedIOCqRingOffsets()
 	sqArraySize := sqe.SizeBytes() * int(fd.ioRings.SqRingEntries)
 	cqArraySize := (*linux.IOUringCqe)(nil).SizeBytes() * int(fd.ioRings.CqRingEntries)
+	cqesOffset, ok := hostarch.CacheLineRoundUp(uint64(fd.ioRings.SizeBytes()))
+	if !ok {
+		return -1, linuxerr.EOVERFLOW
+	}
 
-	// Fetch all buffers initially.
-	fetchRB := true
-	fetchSQA := true
-	fetchCQA := true
-
-	var view, sqaView, cqaView []byte
 	submitted := uint32(0)
 
 	for toSubmit > submitted {
@@ -362,81 +310,93 @@ func (fd *FileDescription) ProcessSubmissions(t *kernel.Task, toSubmit uint32, m
 			return -1, linuxerr.EINTR
 		}
 
-		if fetchRB {
-			view, err = fd.ioRingsBuf.view(fd.ioRings.SizeBytes())
-			if err != nil {
-				return -1, err
-			}
-		}
-
 		// Note: The kernel uses sqHead as a cursor and writes cqTail. Userspace
 		// uses cqHead as a cursor and writes sqTail.
+		var sqHead, sqTail uint32
+		if err := fd.rbmf.alloc.WithInternalMappings(hostarch.Read, func(rb safemem.BlockSeq) error {
+			fd.ioRingsBuf.init(rb)
+			view, err := fd.ioRingsBuf.view(fd.ioRings.SizeBytes())
+			if err != nil {
+				return err
+			}
+			// Load the pointers once, so we work with a stable value. Particularly,
+			// userspace can update the SQ tail at any time.
+			sqHead = atomicUint32AtOffset(view, int(sqOff.Head)).Load()
+			sqTail = atomicUint32AtOffset(view, int(sqOff.Tail)).Load()
+			fd.ioRingsBuf.drop()
+			return nil
+		}); err != nil {
+			return -1, err
+		}
 
-		sqHeadPtr := atomicUint32AtOffset(view, int(sqOff.Head))
-		sqTailPtr := atomicUint32AtOffset(view, int(sqOff.Tail))
-		cqHeadPtr := atomicUint32AtOffset(view, int(cqOff.Head))
-		cqTailPtr := atomicUint32AtOffset(view, int(cqOff.Tail))
-		overflowPtr := atomicUint32AtOffset(view, int(cqOff.Overflow))
-
-		// Load the pointers once, so we work with a stable value. Particularly,
-		// userspace can update the SQ tail at any time.
-		sqHead := sqHeadPtr.Load()
-		sqTail := sqTailPtr.Load()
-
-		// Is the submission queue is empty?
+		// Is the submission queue empty?
 		if sqHead == sqTail {
 			return int(submitted), nil
 		}
 
 		// We have at least one pending sqe, unmarshal the first from the
 		// submission queue.
-		if fetchSQA {
-			sqaView, err = fd.sqesBuf.view(sqArraySize)
+		if err := fd.sqemf.alloc.WithInternalMappings(hostarch.Read, func(sqes safemem.BlockSeq) error {
+			fd.sqesBuf.init(sqes)
+			sqaView, err := fd.sqesBuf.view(sqArraySize)
 			if err != nil {
-				return -1, err
+				return err
 			}
+			sqaOff := int(sqHead&fd.ioRings.SqRingMask) * sqe.SizeBytes()
+			sqe.UnmarshalUnsafe(sqaView[sqaOff : sqaOff+sqe.SizeBytes()])
+			fd.sqesBuf.drop()
+			return nil
+		}); err != nil {
+			return -1, err
 		}
-		sqaOff := int(sqHead&fd.ioRings.SqRingMask) * sqe.SizeBytes()
-		sqe.UnmarshalUnsafe(sqaView[sqaOff : sqaOff+sqe.SizeBytes()])
-		fetchSQA = fd.sqesBuf.drop()
 
 		// Dispatch request from unmarshalled entry.
 		cqe := fd.ProcessSubmission(t, &sqe, flags)
 
-		// Advance sq head.
-		sqHeadPtr.Add(1)
-
-		// Load once so we have stable values. Particularly, userspace can
-		// update the CQ head at any time.
-		cqHead := cqHeadPtr.Load()
-		cqTail := cqTailPtr.Load()
-
-		// Marshal response to completion queue.
-		if (cqTail - cqHead) >= fd.ioRings.CqRingEntries {
-			// CQ ring full.
-			fd.ioRings.CqOverflow++
-			overflowPtr.Store(fd.ioRings.CqOverflow)
-		} else {
-			// Have room in CQ, marshal CQE.
-			if fetchCQA {
-				cqaView, err = fd.cqesBuf.view(cqArraySize)
-				if err != nil {
-					return -1, err
-				}
-			}
-			cqaOff := int(cqTail&fd.ioRings.CqRingMask) * cqe.SizeBytes()
-			cqe.MarshalUnsafe(cqaView[cqaOff : cqaOff+cqe.SizeBytes()])
-			fetchCQA, err = fd.cqesBuf.writebackWindow(cqaOff, cqe.SizeBytes())
+		if err := fd.rbmf.alloc.WithInternalMappings(hostarch.ReadWrite, func(rb safemem.BlockSeq) error {
+			fd.ioRingsBuf.init(rb)
+			view, err := fd.ioRingsBuf.view(fd.ioRings.SizeBytes())
 			if err != nil {
-				return -1, err
+				return err
+			}
+			sqHeadPtr := atomicUint32AtOffset(view, int(sqOff.Head))
+			cqHeadPtr := atomicUint32AtOffset(view, int(cqOff.Head))
+			cqTailPtr := atomicUint32AtOffset(view, int(cqOff.Tail))
+			overflowPtr := atomicUint32AtOffset(view, int(cqOff.Overflow))
+
+			// Advance sq head.
+			sqHeadPtr.Add(1)
+
+			// Load once so we have stable values. Particularly, userspace can
+			// update the CQ head at any time.
+			cqHead := cqHeadPtr.Load()
+			cqTail := cqTailPtr.Load()
+
+			// Marshal response to completion queue.
+			if (cqTail - cqHead) >= fd.ioRings.CqRingEntries {
+				// CQ ring full.
+				fd.ioRings.CqOverflow++
+				overflowPtr.Store(fd.ioRings.CqOverflow)
+			} else {
+				// Have room in CQ, marshal CQE.
+				fd.cqesBuf.init(rb.DropFirst(int(cqesOffset)))
+				cqaView, err := fd.cqesBuf.view(cqArraySize)
+				if err != nil {
+					return err
+				}
+				cqaOff := int(cqTail&fd.ioRings.CqRingMask) * cqe.SizeBytes()
+				cqe.MarshalUnsafe(cqaView[cqaOff : cqaOff+cqe.SizeBytes()])
+				if _, err := fd.cqesBuf.writebackWindow(cqaOff, cqe.SizeBytes()); err != nil {
+					return err
+				}
+
+				// Advance cq tail.
+				cqTailPtr.Add(1)
 			}
 
-			// Advance cq tail.
-			cqTailPtr.Add(1)
-		}
-
-		fetchRB, err = fd.ioRingsBuf.writeback(fd.ioRings.SizeBytes())
-		if err != nil {
+			_, err = fd.ioRingsBuf.writeback(fd.ioRings.SizeBytes())
+			return err
+		}); err != nil {
 			return -1, err
 		}
 
@@ -541,21 +501,22 @@ type sqEntriesFile struct {
 	memmap.MappableNoTrackMappings
 	memmap.MappableNoHugepages
 
-	fr memmap.FileRange
+	alloc pgalloc.MemoryFileAllocatedRange
 }
 
 // Translate implements memmap.Mappable.Translate.
 func (sqemf *sqEntriesFile) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
-	if required.End > sqemf.fr.Length() {
+	fr := sqemf.alloc.FileRange()
+	if required.End > fr.Length() {
 		return nil, &memmap.BusError{linuxerr.EFAULT}
 	}
 
-	if source := optional.Intersect(memmap.MappableRange{0, sqemf.fr.Length()}); source.Length() != 0 {
+	if source := optional.Intersect(memmap.MappableRange{0, fr.Length()}); source.Length() != 0 {
 		return []memmap.Translation{
 			{
 				Source: source,
-				File:   pgalloc.MemoryFileFromContext(ctx),
-				Offset: sqemf.fr.Start + source.Start,
+				File:   sqemf.alloc.MemoryFile(),
+				Offset: fr.Start + source.Start,
 				Perms:  hostarch.AnyAccess,
 			},
 		}, nil
@@ -564,28 +525,29 @@ func (sqemf *sqEntriesFile) Translate(ctx context.Context, required, optional me
 	return nil, linuxerr.EFAULT
 }
 
-// ringBuffersFile implements memmap.Mappable for SQ and CQ ring buffers.
+// ringsBufferFile implements memmap.Mappable for SQ and CQ ring buffers.
 //
 // +stateify savable
 type ringsBufferFile struct {
 	memmap.MappableNoTrackMappings
 	memmap.MappableNoHugepages
 
-	fr memmap.FileRange
+	alloc pgalloc.MemoryFileAllocatedRange
 }
 
 // Translate implements memmap.Mappable.Translate.
 func (rbmf *ringsBufferFile) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
-	if required.End > rbmf.fr.Length() {
+	fr := rbmf.alloc.FileRange()
+	if required.End > fr.Length() {
 		return nil, &memmap.BusError{linuxerr.EFAULT}
 	}
 
-	if source := optional.Intersect(memmap.MappableRange{0, rbmf.fr.Length()}); source.Length() != 0 {
+	if source := optional.Intersect(memmap.MappableRange{0, fr.Length()}); source.Length() != 0 {
 		return []memmap.Translation{
 			{
 				Source: source,
-				File:   pgalloc.MemoryFileFromContext(ctx),
-				Offset: rbmf.fr.Start + source.Start,
+				File:   rbmf.alloc.MemoryFile(),
+				Offset: fr.Start + source.Start,
 				Perms:  hostarch.AnyAccess,
 			},
 		}, nil

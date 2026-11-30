@@ -118,7 +118,7 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 	}
 
 	// memFD should be detected as not being a notification FD.
-	memFD := s.memoryFile.FD()
+	memFD := s.memoryFile.FDs()[0]
 	if fd, err := ownSeccompNotifyFD(uintptr(memFD)); err == nil {
 		t.Fatalf("ownSeccompNotifyFD(memory file) = %d, want error", fd)
 	}
@@ -140,15 +140,13 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 	dead.dead.Store(true)
 	first := &dead.syscallThread.seccompNotify
 	// The second owner is a syscall thread that `destroy` can clean up.
-	fr, err := s.memoryFile.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
-	if err != nil {
-		t.Fatalf("cannot allocate a syscall message: %v", err)
-	}
 	second := syscallThread{
 		subproc:       &subprocess{memoryFile: s.memoryFile},
 		thread:        &thread{},
-		stackRange:    fr,
 		seccompNotify: atomicbitops.FromInt32(-1),
+	}
+	if err := second.stackRange.Allocate(s.memoryFile, uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System}); err != nil {
+		t.Fatalf("cannot allocate a syscall message: %v", err)
 	}
 
 	// A duplicate of the listener has no owner.

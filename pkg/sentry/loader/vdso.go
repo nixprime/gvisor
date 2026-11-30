@@ -195,39 +195,35 @@ func PrepareVDSO(mf *pgalloc.MemoryFile) (*VDSO, error) {
 		return nil, fmt.Errorf("VDSO size overflows? %#x", len(vdsodata.Binary))
 	}
 
-	vdso, err := mf.Allocate(uint64(size), pgalloc.AllocOpts{Kind: usage.System})
+	// TODO(gvisor.dev/issue/157): Don't advertise the VDSO, as
+	// some applications may not be able to handle multiple [vdso]
+	// hints.
+	vdso, err := mm.NewSpecialMappable("", mf, uint64(size), pgalloc.AllocOpts{Kind: usage.System})
 	if err != nil {
 		return nil, fmt.Errorf("unable to allocate VDSO memory: %v", err)
 	}
 
-	ims, err := mf.MapInternal(vdso, hostarch.ReadWrite)
-	if err != nil {
-		mf.DecRef(vdso)
-		return nil, fmt.Errorf("unable to map VDSO memory: %v", err)
-	}
-
-	_, err = safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(vdsodata.Binary)))
-	if err != nil {
-		mf.DecRef(vdso)
+	if err := vdso.AllocatedRange().WithInternalMappings(hostarch.ReadWrite, func(ims safemem.BlockSeq) error {
+		_, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(vdsodata.Binary)))
+		return err
+	}); err != nil {
+		vdso.DecRef(context.Background())
 		return nil, fmt.Errorf("unable to copy VDSO into memory: %v", err)
 	}
 
 	// Finally, allocate a param page for this VDSO.
-	paramPage, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
+	paramPage, err := mm.NewSpecialMappable("[vvar]", mf, uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
 	if err != nil {
-		mf.DecRef(vdso)
+		vdso.DecRef(context.Background())
 		return nil, fmt.Errorf("unable to allocate VDSO param page: %v", err)
 	}
 
 	return &VDSO{
-		ParamPage: mm.NewSpecialMappable("[vvar]", mf, paramPage),
-		// TODO(gvisor.dev/issue/157): Don't advertise the VDSO, as
-		// some applications may not be able to handle multiple [vdso]
-		// hints.
-		vdso:  mm.NewSpecialMappable("", mf, vdso),
-		os:    info.os,
-		arch:  info.arch,
-		phdrs: info.phdrs,
+		ParamPage: paramPage,
+		vdso:      vdso,
+		os:        info.os,
+		arch:      info.arch,
+		phdrs:     info.phdrs,
 	}, nil
 }
 
@@ -236,17 +232,15 @@ func PrepareVDSO(mf *pgalloc.MemoryFile) (*VDSO, error) {
 // is fixed when the VDSO is linked, see vdso/vdso_*.lds:_params.
 const vdsoParamsOffset = 0x1000
 
-// ParamsFileRange returns the range of v.ParamPage at which the VDSO expects
-// its parameters (see kernel.VDSOParamPage).
+// ParamsOffset returns the byte offset within v.ParamPage at which the VDSO
+// expects its parameters (see kernel.VDSOParamPage).
 //
 // The parameter page is mapped just before the VDSO, and the VDSO expects its
 // parameters vdsoParamsOffset bytes before its own start. If the page size is
 // larger than vdsoParamsOffset, the parameters are thus at the end of the
 // parameter page rather than at its start.
-func (v *VDSO) ParamsFileRange() memmap.FileRange {
-	fr := v.ParamPage.FileRange()
-	fr.Start = fr.End - vdsoParamsOffset
-	return fr
+func (v *VDSO) ParamsOffset() uint64 {
+	return v.ParamPage.Length() - vdsoParamsOffset
 }
 
 // loadVDSO loads the VDSO into m.

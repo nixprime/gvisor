@@ -17,9 +17,10 @@
 //
 // Lock order:
 //
-//	AsyncPagesFileLoad.amflsMu
-//	  MemoryFile.mu
-//	    AsyncPagesFileLoad.mu
+//	MemoryFileAllocatedRange.mu
+//	  AsyncPagesFileLoad.amflsMu
+//	    MemoryFile.mu
+//	      AsyncPagesFileLoad.mu
 package pgalloc
 
 import (
@@ -677,18 +678,22 @@ type allocState struct {
 	huge       bool
 }
 
-// Allocate returns a range of initially-zeroed pages of the given length, with
-// a single reference on each page held by the caller. When the last reference
-// on an allocated page is released, ownership of the page is returned to the
-// MemoryFile, allowing it to be returned by a future call to Allocate.
+// Allocate returns a range of initially-zeroed pages of length mr.Length(),
+// with a single File mapping from mr in fms to the returned range with
+// permissions at, in the sense of memmap.File.AddFileMapping. Ranges returned
+// by Allocate are never read-only in the sense of
+// memmap.FileMappingSpace.BeginFileMappingReadOnly. When the last mapping or
+// pin on an allocated page is released, ownership of the page is returned to
+// the MemoryFile, allowing it to be returned by a future call to Allocate.
 //
 // Preconditions:
-//   - length > 0.
-//   - length must be page-aligned.
-//   - If opts.Hugepage == true, length must be hugepage-aligned.
-func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, error) {
-	if length == 0 || !hostarch.IsPageAligned(length) || (opts.Huge && !hostarch.IsHugePageAligned(length)) {
-		panic(fmt.Sprintf("invalid allocation length: %#x", length))
+//   - mr.Length() > 0.
+//   - mr must be page-aligned.
+//   - If opts.Huge == true, mr.Length() must be hugepage-aligned.
+func (f *MemoryFile) Allocate(fms memmap.FileMappingSpace, mr memmap.Uint64Range, at hostarch.AccessType, opts AllocOpts) (memmap.FileRange, error) {
+	length := mr.Length()
+	if !mr.WellFormed() || length == 0 || !hostarch.IsPageAligned(mr.Start) || !hostarch.IsPageAligned(mr.End) || (opts.Huge && !hostarch.IsHugePageAligned(length)) {
+		panic(fmt.Sprintf("invalid allocation range: %v", mr))
 	}
 
 	alloc := allocState{
@@ -749,13 +754,13 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 		// Nothing for us to do.
 	case AllocateAndCommit:
 		if err := f.commitFile(fr); err != nil {
-			f.DecRef(fr)
+			f.RemoveFileMapping(fms, mr, fr.Start)
 			return memmap.FileRange{}, err
 		}
 	case AllocateAndWritePopulate:
-		dsts, err = f.MapInternal(fr, hostarch.Write)
+		_, dsts, err = f.MapInternal(fr, fr, hostarch.Write)
 		if err != nil {
-			f.DecRef(fr)
+			f.RemoveFileMapping(fms, mr, fr.Start)
 			return memmap.FileRange{}, err
 		}
 		if canPopulate() {
@@ -775,7 +780,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 			// AllocateAndCommit.
 			if !f.manuallyZero(fr) && opts.Mode == AllocateAndCommit {
 				if err := f.commitFile(fr); err != nil {
-					f.DecRef(fr)
+					f.RemoveFileMapping(fms, mr, fr.Start)
 					return memmap.FileRange{}, err
 				}
 			}
@@ -793,9 +798,9 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 
 	if alloc.opts.ReaderFunc != nil {
 		if dsts.IsEmpty() {
-			dsts, err = f.MapInternal(fr, hostarch.Write)
+			_, dsts, err = f.MapInternal(fr, fr, hostarch.Write)
 			if err != nil {
-				f.DecRef(fr)
+				f.RemoveFileMapping(fms, mr, fr.Start)
 				return memmap.FileRange{}, err
 			}
 		}
@@ -804,7 +809,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 		if un < length {
 			// Free unused memory and update fr to contain only the memory that is
 			// still allocated.
-			f.DecRef(memmap.FileRange{fr.Start + un, fr.End})
+			f.RemoveFileMapping(fms, memmap.Uint64Range{mr.Start + un, mr.End}, fr.Start+un)
 			fr.End = fr.Start + un
 		}
 		if err != nil {
@@ -1344,8 +1349,37 @@ func (f *MemoryFile) FirstSharedRange(fr memmap.FileRange) (memmap.FileRange, bo
 	return sr, sr.Length() != 0
 }
 
-// IncRef implements memmap.File.IncRef.
-func (f *MemoryFile) IncRef(fr memmap.FileRange, memCgID uint32) {
+// AddFileMapping implements memmap.File.AddFileMapping.
+func (f *MemoryFile) AddFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64, at hostarch.AccessType, memCgID uint32) bool {
+	if !mr.WellFormed() || mr.Length() == 0 || !hostarch.IsPageAligned(mr.Start) || !hostarch.IsPageAligned(mr.End) || !hostarch.IsPageAligned(offset) {
+		panic(fmt.Sprintf("invalid mapping: mr=%v offset=%#x", mr, offset))
+	}
+	fr := memmap.FileRange{offset, offset + mr.Length()}
+	if !fr.WellFormed() {
+		panic(fmt.Sprintf("invalid file range: %v", fr))
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.incRefLocked(fr)
+	return false
+}
+
+// RemoveFileMapping implements memmap.File.RemoveFileMapping.
+func (f *MemoryFile) RemoveFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64) {
+	if !mr.WellFormed() || mr.Length() == 0 || !hostarch.IsPageAligned(mr.Start) || !hostarch.IsPageAligned(mr.End) || !hostarch.IsPageAligned(offset) {
+		panic(fmt.Sprintf("invalid mapping: mr=%v offset=%#x", mr, offset))
+	}
+	fr := memmap.FileRange{offset, offset + mr.Length()}
+	if !fr.WellFormed() {
+		panic(fmt.Sprintf("invalid file range: %v", fr))
+	}
+
+	f.decRef(fr)
+}
+
+// PinPages implements memmap.File.PinPages.
+func (f *MemoryFile) PinPages(fr memmap.FileRange, memCgID uint32) error {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
@@ -1353,6 +1387,21 @@ func (f *MemoryFile) IncRef(fr memmap.FileRange, memCgID uint32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.incRefLocked(fr)
+	return nil
+}
+
+// UnpinPages implements memmap.File.UnpinPages.
+func (f *MemoryFile) UnpinPages(fr memmap.FileRange) {
+	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
+		panic(fmt.Sprintf("invalid range: %v", fr))
+	}
+
+	f.decRef(fr)
+}
+
+// MakeFileMappingsWritable implements memmap.File.MakeFileMappingsWritable.
+func (f *MemoryFile) MakeFileMappingsWritable(required, optional memmap.FileRange) error {
+	return nil
 }
 
 // Preconditions: f.mu must be locked.
@@ -1365,7 +1414,7 @@ func (f *MemoryFile) incRefLocked(fr memmap.FileRange) {
 		unfree.MutateFullRange(chunkFR, func(ufseg unfreeIterator) bool {
 			uf := ufseg.ValuePtr()
 			if uf.refs <= 0 {
-				panic(fmt.Sprintf("IncRef(%v) called with %d references on pages %v", fr, uf.refs, ufseg.Range()))
+				panic(fmt.Sprintf("incRefLocked(%v) called with %d references on pages %v", fr, uf.refs, ufseg.Range()))
 			}
 			uf.refs++
 			return true
@@ -1374,12 +1423,7 @@ func (f *MemoryFile) incRefLocked(fr memmap.FileRange) {
 	})
 }
 
-// DecRef implements memmap.File.DecRef.
-func (f *MemoryFile) DecRef(fr memmap.FileRange) {
-	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
-		panic(fmt.Sprintf("invalid range: %v", fr))
-	}
-
+func (f *MemoryFile) decRef(fr memmap.FileRange) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -1394,7 +1438,7 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 		unfree.MutateFullRange(chunkFR, func(ufseg unfreeIterator) bool {
 			uf := ufseg.ValuePtr()
 			if uf.refs <= 0 {
-				panic(fmt.Sprintf("DecRef(%v) called with %d references on pages %v", fr, uf.refs, ufseg.Range()))
+				panic(fmt.Sprintf("decRef(%v) called with %d references on pages %v", fr, uf.refs, ufseg.Range()))
 			}
 			uf.refs--
 			if uf.refs == 0 {
@@ -1616,17 +1660,20 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 }
 
 // MapInternal implements memmap.File.MapInternal.
-func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
-	if !fr.WellFormed() || fr.Length() == 0 {
-		panic(fmt.Sprintf("invalid range: %v", fr))
+func (f *MemoryFile) MapInternal(required, optional memmap.FileRange, at hostarch.AccessType) (uint64, safemem.BlockSeq, error) {
+	if !required.WellFormed() || required.Length() == 0 || !optional.IsSupersetOf(required) {
+		panic(fmt.Sprintf("invalid ranges: required=%v optional=%v", required, optional))
 	}
 	if at.Execute {
-		return safemem.BlockSeq{}, linuxerr.EACCES
+		return 0, safemem.BlockSeq{}, linuxerr.EACCES
 	}
 
+	fr := optional
 	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		if err := amfl.awaitLoad(fr); err != nil {
-			return safemem.BlockSeq{}, err
+		var err error
+		fr, err = amfl.resolveLoadedRange(required, optional, true /* alignOnlyIfFullOptional */)
+		if err != nil {
+			return 0, safemem.BlockSeq{}, err
 		}
 	}
 
@@ -1637,13 +1684,13 @@ func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (s
 		f.forEachMappingSlice(fr, func(bs []byte) {
 			seq = safemem.BlockSeqOf(safemem.BlockFromSafeSlice(bs))
 		})
-		return seq, nil
+		return fr.Start, seq, nil
 	}
 	blocks := make([]safemem.Block, 0, chunks)
 	f.forEachMappingSlice(fr, func(bs []byte) {
 		blocks = append(blocks, safemem.BlockFromSafeSlice(bs))
 	})
-	return safemem.BlockSeqFromSlice(blocks), nil
+	return fr.Start, safemem.BlockSeqFromSlice(blocks), nil
 }
 
 // forEachMappingSlice invokes fn on a sequence of byte slices that
@@ -2001,19 +2048,28 @@ func (f *MemoryFile) File() *os.File {
 	return f.file
 }
 
-// DataFD implements memmap.File.DataFD.
-func (f *MemoryFile) DataFD(fr memmap.FileRange) (int, error) {
+// DataFDs implements memmap.File.DataFDs.
+func (f *MemoryFile) DataFDs(required, optional memmap.FileRange, at hostarch.AccessType) (memmap.FDRangeSeq, error) {
+	if !required.WellFormed() || required.Length() == 0 || !optional.IsSupersetOf(required) || !hostarch.IsPageAligned(required.Start) || !hostarch.IsPageAligned(required.End) || !hostarch.IsPageAligned(optional.Start) || !hostarch.IsPageAligned(optional.End) {
+		panic(fmt.Sprintf("invalid ranges: required=%v optional=%v", required, optional))
+	}
+	fr := optional
 	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		if err := amfl.awaitLoad(fr); err != nil {
-			return -1, err
+		var err error
+		fr, err = amfl.resolveLoadedRange(required, optional, false /* alignOnlyIfFullOptional */)
+		if err != nil {
+			return memmap.FDRangeSeq{}, err
 		}
 	}
-	return f.FD(), nil
+	return memmap.FDRangeSeqOf(memmap.FDRange{
+		FD:        int(f.file.Fd()),
+		FileRange: fr,
+	}), nil
 }
 
-// FD implements memmap.File.FD.
-func (f *MemoryFile) FD() int {
-	return int(f.file.Fd())
+// FDs implements memmap.File.FDs.
+func (f *MemoryFile) FDs() []int {
+	return []int{int(f.file.Fd())}
 }
 
 // IsDiskBacked returns true if f is backed by a file on disk.

@@ -885,7 +885,7 @@ func New(args Args) (*Loader, error) {
 
 	// Create timekeeper.
 	tk := kernel.NewTimekeeper()
-	params := kernel.NewVDSOParamPage(l.k.MemoryFile(), vdso.ParamsFileRange())
+	params := kernel.NewVDSOParamPage(vdso.ParamPage.AllocatedRange(), vdso.ParamsOffset())
 	tk.SetClocks(time.NewCalibratedClocks(shouldEnableClockMonotonicRaw(args.Spec, args.Conf)), params)
 	args.StartupTimer.Reached("timekeeper configured")
 

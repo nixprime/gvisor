@@ -203,11 +203,12 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 		}
 		if !e.Mapped {
 			// Every page of a hole is backed by the same zero page.
+			zeroPageStart := i.fs.zeroPage.FileRange().Start
 			for end := min(e.Off+e.Length, required.End); off < end; off += uint64(hostarch.PageSize) {
 				ts = append(ts, memmap.Translation{
 					Source: memmap.MappableRange{Start: off, End: off + uint64(hostarch.PageSize)},
 					File:   i.fs.memoryFile,
-					Offset: i.fs.zeroPage.Start,
+					Offset: zeroPageStart,
 					Perms:  hostarch.ReadExecute,
 				})
 			}
@@ -243,28 +244,25 @@ var inodeTranslateWriteWarnOnce sync.Once
 func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.FileRange, error) {
 	i.inlineTailMu.Lock()
 	defer i.inlineTailMu.Unlock()
-	if i.inlineTail.Length() != 0 {
-		return i.inlineTail, nil
+	if fr := i.inlineTail.FileRange(); fr.Length() != 0 {
+		return fr, nil
 	}
 	data, err := i.fs.image.BytesAt(e.ImageOff, e.Length)
 	if err != nil {
 		return memmap.FileRange{}, err
 	}
 	length, _ := hostarch.PageRoundUp(e.Length)
-	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
-	if err != nil {
+	if err := i.inlineTail.Allocate(i.fs.memoryFile, length, pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)}); err != nil {
 		return memmap.FileRange{}, err
 	}
-	dsts, err := i.fs.memoryFile.MapInternal(fr, hostarch.Write)
-	if err == nil {
-		_, err = safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data)))
-	}
-	if err != nil {
-		i.fs.memoryFile.DecRef(fr)
+	if err := i.inlineTail.WithInternalMappings(hostarch.ReadWrite, func(dsts safemem.BlockSeq) error {
+		_, err := safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data)))
+		return err
+	}); err != nil {
+		i.inlineTail.Destroy()
 		return memmap.FileRange{}, err
 	}
-	i.inlineTail = fr
-	return fr, nil
+	return i.inlineTail.FileRange(), nil
 }
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
@@ -283,30 +281,53 @@ type imageMemmapFile struct {
 	image *erofs.Image
 }
 
-// IncRef implements memmap.File.IncRef.
-func (mf *imageMemmapFile) IncRef(fr memmap.FileRange, memCgID uint32) {}
+// AddFileMapping implements memmap.File.AddFileMapping.
+func (mf *imageMemmapFile) AddFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64, at hostarch.AccessType, memCgID uint32) bool {
+	return false
+}
 
-// DecRef implements memmap.File.DecRef.
-func (mf *imageMemmapFile) DecRef(fr memmap.FileRange) {}
+// RemoveFileMapping implements memmap.File.RemoveFileMapping.
+func (mf *imageMemmapFile) RemoveFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64) {
+}
+
+// PinPages implements memmap.File.PinPages.
+func (mf *imageMemmapFile) PinPages(fr memmap.FileRange, memCgID uint32) error {
+	return nil
+}
+
+// UnpinPages implements memmap.File.UnpinPages.
+func (mf *imageMemmapFile) UnpinPages(fr memmap.FileRange) {}
+
+// MakeFileMappingsWritable implements memmap.File.MakeFileMappingsWritable.
+func (mf *imageMemmapFile) MakeFileMappingsWritable(required, optional memmap.FileRange) error {
+	return nil
+}
 
 // MapInternal implements memmap.File.MapInternal.
-func (mf *imageMemmapFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+func (mf *imageMemmapFile) MapInternal(required, optional memmap.FileRange, at hostarch.AccessType) (uint64, safemem.BlockSeq, error) {
 	if at.Write {
-		return safemem.BlockSeq{}, &memmap.BusError{Err: linuxerr.EROFS}
+		return 0, safemem.BlockSeq{}, &memmap.BusError{Err: linuxerr.EROFS}
 	}
-	bytes, err := mf.image.BytesAt(fr.Start, fr.Length())
+	bytes, err := mf.image.BytesAt(optional.Start, optional.Length())
+	if err == nil {
+		return optional.Start, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(bytes)), nil
+	}
+	if optional == required {
+		return 0, safemem.BlockSeq{}, &memmap.BusError{Err: err}
+	}
+	bytes, err = mf.image.BytesAt(required.Start, required.Length())
 	if err != nil {
-		return safemem.BlockSeq{}, &memmap.BusError{Err: err}
+		return 0, safemem.BlockSeq{}, &memmap.BusError{Err: err}
 	}
-	return safemem.BlockSeqOf(safemem.BlockFromSafeSlice(bytes)), nil
+	return required.Start, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(bytes)), nil
 }
 
-// DataFD implements memmap.File.DataFD.
-func (mf *imageMemmapFile) DataFD(fr memmap.FileRange) (int, error) {
-	return mf.FD(), nil
+// DataFDs implements memmap.File.DataFDs.
+func (mf *imageMemmapFile) DataFDs(required, optional memmap.FileRange, at hostarch.AccessType) (memmap.FDRangeSeq, error) {
+	return memmap.FDRangeSeqOf(memmap.FDRange{FD: mf.image.FD(), FileRange: optional}), nil
 }
 
-// FD implements memmap.File.FD.
-func (mf *imageMemmapFile) FD() int {
-	return mf.image.FD()
+// FDs implements memmap.File.FDs.
+func (mf *imageMemmapFile) FDs() []int {
+	return []int{mf.image.FD()}
 }

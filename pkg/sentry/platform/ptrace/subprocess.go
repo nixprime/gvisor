@@ -40,6 +40,10 @@ var (
 	stubInitAddress = linux.TaskSize
 )
 
+// If checkInvariants is true, perform runtime checks for invariants expected
+// by the ptrace package.
+const checkInvariants = false
+
 // Linux kernel errnos which "should never be seen by user programs", but will
 // be revealed to ptrace syscall exit tracing.
 //
@@ -636,8 +640,13 @@ func (s *subprocess) syscall(sysno uintptr, args ...arch.SyscallArgument) (uintp
 }
 
 // MapFile implements platform.AddressSpace.MapFile.
-func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
-	fd, err := f.DataFD(fr)
+func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, required, optional memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	fdrs, err := f.DataFDs(required, optional, at)
+	if checkInvariants {
+		if checkErr := memmap.CheckDataFDsResult(required, optional, fdrs, err); checkErr != nil {
+			panic(fmt.Sprintf("File(%T).DataFDs(%v, %v, %v): %v", f, required, optional, at, checkErr))
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -645,15 +654,21 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 	if precommit {
 		flags |= unix.MAP_POPULATE
 	}
-	_, err = s.syscall(
-		unix.SYS_MMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(fr.Length())},
-		arch.SyscallArgument{Value: uintptr(at.Prot())},
-		arch.SyscallArgument{Value: uintptr(flags | unix.MAP_SHARED | unix.MAP_FIXED)},
-		arch.SyscallArgument{Value: uintptr(fd)},
-		arch.SyscallArgument{Value: uintptr(fr.Start)})
-	return err
+	for ; !fdrs.IsEmpty(); fdrs = fdrs.Tail() {
+		fdr := fdrs.Head()
+		fdrAddr := addr + hostarch.Addr(fdr.Start-optional.Start)
+		if _, err := s.syscall(
+			unix.SYS_MMAP,
+			arch.SyscallArgument{Value: uintptr(fdrAddr)},
+			arch.SyscallArgument{Value: uintptr(fdr.Length())},
+			arch.SyscallArgument{Value: uintptr(at.Prot())},
+			arch.SyscallArgument{Value: uintptr(flags | unix.MAP_SHARED | unix.MAP_FIXED)},
+			arch.SyscallArgument{Value: uintptr(fdr.FD)},
+			arch.SyscallArgument{Value: uintptr(fdr.Start)}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Unmap implements platform.AddressSpace.Unmap.

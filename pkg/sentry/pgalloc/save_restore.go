@@ -605,7 +605,7 @@ func (f *MemoryFile) newHostFileDataSeeker() *hostFileDataSeeker {
 	if f.opts.DiskBackedFile && !f.seekDataReportsDirtyPages() {
 		return nil
 	}
-	return &hostFileDataSeeker{fd: f.FD(), size: f.TotalSize()}
+	return &hostFileDataSeeker{fd: int(f.file.Fd()), size: f.TotalSize()}
 }
 
 // seekDataReportsDirtyPages reports whether SEEK_DATA on f's backing file
@@ -614,7 +614,7 @@ func (f *MemoryFile) newHostFileDataSeeker() *hostFileDataSeeker {
 // fstatfs on overlayfs does not identify the filesystem that answers SEEK_DATA.
 func (f *MemoryFile) seekDataReportsDirtyPages() bool {
 	var statfs unix.Statfs_t
-	if err := unix.Fstatfs(f.FD(), &statfs); err != nil {
+	if err := unix.Fstatfs(int(f.file.Fd()), &statfs); err != nil {
 		log.Warningf("PERF: MemoryFile(%p): fstatfs failed, scanning all possibly committed pages: %v", f, err)
 		return false
 	}
@@ -1625,6 +1625,122 @@ func (f *MemoryFile) AwaitLoadAll() error {
 	return nil
 }
 
+const (
+	asyncLoadAlign     = 32 << 20 // 32 MiB
+	asyncLoadAlignMask = asyncLoadAlign - 1
+)
+
+// resolveLoadedRange blocks if any page in required is still unloaded, then
+// returns the largest contiguous subset of optional containing required whose
+// pages are loaded.
+//
+// If alignOnlyIfFullOptional is false, waiting aligns the required page range
+// to asyncLoadAlign (clamped to optional). If alignOnlyIfFullOptional is true,
+// waiting only uses that aligned range if it spans all of optional.
+//
+// Preconditions:
+//   - required.Length() > 0.
+//   - optional.IsSupersetOf(required).
+//   - At least one reference must be held on all unloaded pages in optional.
+func (amfl *asyncMemoryFileLoad) resolveLoadedRange(required, optional memmap.FileRange, alignOnlyIfFullOptional bool) (memmap.FileRange, error) {
+	optPages := memmap.FileRange{
+		Start: hostarch.PageRoundDown(optional.Start),
+		End:   hostarch.MustPageRoundUp(optional.End),
+	}
+	// Lockless fast path:
+	if optPages.End <= amfl.minUnloaded.Load() {
+		return optional, nil
+	}
+
+	reqPages := memmap.FileRange{
+		Start: hostarch.PageRoundDown(required.Start),
+		End:   hostarch.MustPageRoundUp(required.End),
+	}
+
+	apfl := amfl.pf
+	apfl.mu.Lock()
+	if _, gap := amfl.unloaded.Find(reqPages.Start); gap.Ok() && gap.End() >= reqPages.End {
+		// All required pages are already loaded; immediately return the largest
+		// contiguous subset of optional that has already been loaded.
+		loaded := optional.Intersect(gap.Range())
+		apfl.mu.Unlock()
+		return loaded, nil
+	}
+	if err := apfl.err(); err != nil {
+		// A previous error means that unloaded pages in reqPages will never be
+		// loaded.
+		apfl.mu.Unlock()
+		return memmap.FileRange{}, err
+	}
+
+	waitFR := reqPages
+	alignedEnd := (reqPages.End + asyncLoadAlignMask) &^ asyncLoadAlignMask
+	if alignedEnd < reqPages.End || alignedEnd > optPages.End {
+		alignedEnd = optPages.End
+	}
+	aligned := memmap.FileRange{
+		Start: max(reqPages.Start&^asyncLoadAlignMask, optPages.Start),
+		End:   alignedEnd,
+	}
+	if !alignOnlyIfFullOptional || aligned == optPages {
+		waitFR = aligned
+	}
+
+	w := aplWaiterPool.Get().(*aplWaiter)
+	defer aplWaiterPool.Put(w)
+	w.fr = waitFR
+	w.pending = 0
+	amfl.unloaded.MutateRange(waitFR, func(ulseg aplUnloadedIterator) bool {
+		ul := ulseg.ValuePtr()
+		ulFR := ulseg.Range()
+		ullen := ulFR.Length()
+		if len(ul.waiters) == 0 {
+			apfl.bytesWaited += ullen
+			if !ul.started {
+				apfl.priority.PushBack(aplFileRange{amfl, ulFR})
+			}
+			if logAwaitedLoads {
+				log.Infof("MemoryFile(%p): prioritize %v", amfl.f, ulFR)
+			}
+		}
+		ul.waiters = append(ul.waiters, w)
+		w.pending += ullen
+		return true
+	})
+	pending := w.pending != 0
+	if pending {
+		w.timeStart = gohacks.Nanotime()
+		if apfl.numWaiters == 0 {
+			apfl.timeStartWaiters = w.timeStart
+		}
+		apfl.numWaiters++
+		apfl.totalWaiters++
+	}
+	apfl.mu.Unlock()
+	if pending {
+		if logAwaitedLoads {
+			log.Infof("MemoryFile(%p): awaitLoad goid %d start: %v (%d bytes)", amfl.f, goid.Get(), waitFR, waitFR.Length())
+		}
+		w.wakeup.WaitAndAckAll()
+		if logAwaitedLoads {
+			waitNS := gohacks.Nanotime() - w.timeStart
+			log.Infof("MemoryFile(%p): awaitLoad goid %d waited %v: %v (%d bytes)", amfl.f, goid.Get(), time.Duration(waitNS), waitFR, waitFR.Length())
+		}
+	}
+
+	if optPages.End <= amfl.minUnloaded.Load() {
+		return optional, nil
+	}
+	apfl.mu.Lock()
+	_, gap := amfl.unloaded.Find(reqPages.Start)
+	err := apfl.err()
+	apfl.mu.Unlock()
+	if gap.Ok() && gap.End() >= reqPages.End {
+		return optional.Intersect(gap.Range()), nil
+	}
+	return memmap.FileRange{}, err
+}
+
 // awaitLoad blocks until data has been loaded for all pages in fr.
 //
 // Preconditions: At least one reference must be held on all unloaded pages in
@@ -1861,7 +1977,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 		wakeups = wakeups[:0]
 		for _, fr := range decRefs {
-			fr.amfl.f.DecRef(fr.FileRange)
+			fr.amfl.f.decRef(fr.FileRange)
 		}
 		decRefs = decRefs[:0]
 	}

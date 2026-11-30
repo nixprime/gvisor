@@ -107,3 +107,97 @@ func TestCheckTranslateResult(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckDataFDsResult(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	req := FileRange{Start: page, End: 3 * page}
+	opt := FileRange{Start: 0, End: 4 * page}
+	testErr := errors.New("datafds failed")
+
+	for _, tc := range []struct {
+		name    string
+		fdrs    FDRangeSeq
+		ferr    error
+		wantErr bool
+	}{
+		{
+			name:    "covers_required_nil_error",
+			fdrs:    FDRangeSeqOf(FDRange{FD: 3, FileRange: req}),
+			ferr:    nil,
+			wantErr: false,
+		},
+		{
+			name:    "covers_optional_nil_error",
+			fdrs:    FDRangeSeqOf(FDRange{FD: 3, FileRange: opt}),
+			ferr:    nil,
+			wantErr: false,
+		},
+		{
+			name: "contiguous_multiple_covers_required_nil_error",
+			fdrs: FDRangeSeqFromSlice([]FDRange{
+				{FD: 3, FileRange: FileRange{Start: page, End: 2 * page}},
+				{FD: 4, FileRange: FileRange{Start: 2 * page, End: 3 * page}},
+			}),
+			ferr:    nil,
+			wantErr: false,
+		},
+		{
+			name: "discontiguous_multiple",
+			fdrs: FDRangeSeqFromSlice([]FDRange{
+				{FD: 3, FileRange: FileRange{Start: 0, End: page}},
+				{FD: 4, FileRange: FileRange{Start: 2 * page, End: 3 * page}},
+			}),
+			ferr:    nil,
+			wantErr: true,
+		},
+		{
+			name:    "negative_fd",
+			fdrs:    FDRangeSeqOf(FDRange{FD: -1, FileRange: req}),
+			ferr:    nil,
+			wantErr: true,
+		},
+		{
+			name:    "covers_required_non_nil_error",
+			fdrs:    FDRangeSeqOf(FDRange{FD: 3, FileRange: req}),
+			ferr:    testErr,
+			wantErr: true,
+		},
+		{
+			name:    "covers_optional_non_nil_error",
+			fdrs:    FDRangeSeqOf(FDRange{FD: 3, FileRange: opt}),
+			ferr:    testErr,
+			wantErr: true,
+		},
+		{
+			name:    "partial_required_non_nil_error",
+			fdrs:    FDRangeSeqOf(FDRange{FD: 3, FileRange: FileRange{Start: page, End: 2 * page}}),
+			ferr:    testErr,
+			wantErr: false,
+		},
+		{
+			name:    "partial_required_nil_error",
+			fdrs:    FDRangeSeqOf(FDRange{FD: 3, FileRange: FileRange{Start: page, End: 2 * page}}),
+			ferr:    nil,
+			wantErr: true,
+		},
+		{
+			name:    "empty_non_nil_error",
+			fdrs:    FDRangeSeq{},
+			ferr:    testErr,
+			wantErr: false,
+		},
+		{
+			name:    "empty_nil_error",
+			fdrs:    FDRangeSeq{},
+			ferr:    nil,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckDataFDsResult(req, opt, tc.fdrs, tc.ferr)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("CheckDataFDsResult() = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+}

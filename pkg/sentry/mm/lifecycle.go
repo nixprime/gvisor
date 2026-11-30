@@ -125,7 +125,7 @@ func (mm *MemoryManager) isolatePMAToVMALocked(pseg pmaIterator, vseg vmaIterato
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) abortForkLocked(ctx context.Context, droppedIDs []memmap.MappingIdentity) []memmap.MappingIdentity {
 	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
-		pseg.ValuePtr().file.DecRef(pseg.fileRange())
+		pseg.ValuePtr().file.RemoveFileMapping(mm, memmap.Uint64Range{uint64(pseg.Start()), uint64(pseg.End())}, pseg.ValuePtr().off)
 	}
 	mm.pmas.RemoveAll()
 	// Fork still exclusively owns mm2's VMA and mapping-accounting
@@ -360,13 +360,20 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 				pma.effectivePerms.Write = false
 			}
 			pma.maxPerms.Write = false
+			pma.internalMappingsAT.Write = false
 		}
 		fr := srcpseg.fileRange()
-		// srcpseg.ValuePtr().file == mm.mf since pma.private == true.
-		mm.mf.IncRef(fr, memCgID)
 		addrRange := srcpseg.Range()
+		// srcpseg.ValuePtr().file == mm.mf since pma.private == true.
+		// Pass hostarch.AnyAccess because isPMACopyOnWriteLocked may later
+		// restore vma.maxPerms if mm2 becomes the sole owner of these pages.
+		readOnly := mm.mf.AddFileMapping(mm2, memmap.Uint64Range{uint64(addrRange.Start), uint64(addrRange.End)}, fr.Start, hostarch.AnyAccess, memCgID)
+		childPMA := *pma
+		if readOnly {
+			childPMA.fileReadOnly = true
+		}
 		mm2.addRSSLocked(addrRange)
-		dstpgap = mm2.pmas.Insert(dstpgap, addrRange, *pma).NextGap()
+		dstpgap = mm2.pmas.Insert(dstpgap, addrRange, childPMA).NextGap()
 	}
 
 	// Between when we call memmap.Mappable.AddMapping while copying vmas and
@@ -417,13 +424,14 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 // +checklocks:mm2.activeMu
 func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterator, dstpgap pmaGapIterator, memCgID uint32) (pmaGapIterator, error) {
 	copyAR := srcpseg.Range()
-	ims, err := srcpseg.getInternalMappingsLocked(copyAR)
+	ims, err := srcpseg.getInternalMappingsLocked(copyAR, hostarch.Read)
 	if err != nil {
 		return dstpgap, err
 	}
 	reader := safemem.BlockSeqReader{Blocks: ims}
 	huge := mm.mf.HugepagesEnabled() && copyAR.IsHugePageAligned()
-	fr, err := mm.mf.Allocate(uint64(copyAR.Length()), pgalloc.AllocOpts{
+	copyMR := memmap.Uint64Range{uint64(copyAR.Start), uint64(copyAR.End)}
+	fr, err := mm.mf.Allocate(mm2, copyMR, hostarch.AnyAccess, pgalloc.AllocOpts{
 		Kind:       usage.Anonymous,
 		MemCgID:    memCgID,
 		Mode:       pgalloc.AllocateAndWritePopulate,
@@ -437,14 +445,16 @@ func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterat
 			err = linuxerr.EHWPOISON
 		}
 		if fr.Length() != 0 {
-			mm.mf.DecRef(fr)
+			mm.mf.RemoveFileMapping(mm2, memmap.Uint64Range{copyMR.Start, copyMR.Start + fr.Length()}, fr.Start)
 		}
 		return dstpgap, err
 	}
 	newpma := srcpseg.Value()
 	newpma.off = fr.Start
 	newpma.huge = huge
+	newpma.fileReadOnly = false
 	newpma.internalMappings = safemem.BlockSeq{}
+	newpma.internalMappingsAT = hostarch.NoAccess
 	mm2.addRSSLocked(copyAR)
 	return mm2.pmas.Insert(dstpgap, copyAR, newpma).NextGap(), nil
 }

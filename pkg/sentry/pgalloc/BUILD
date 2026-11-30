@@ -1,10 +1,17 @@
-load("//pkg/sync/locking:locking.bzl", "declare_mutex")
+load("//pkg/sync/locking:locking.bzl", "declare_mutex", "declare_rwmutex")
 load("//tools:defs.bzl", "go_library", "go_test", "proto_library")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
+)
+
+declare_rwmutex(
+    name = "allocated_range_rwmutex",
+    out = "allocated_range_rwmutex.go",
+    package = "pgalloc",
+    prefix = "allocatedRange",
 )
 
 declare_mutex(
@@ -154,6 +161,8 @@ go_template_instance(
 go_library(
     name = "pgalloc",
     srcs = [
+        "allocated_range.go",
+        "allocated_range_rwmutex.go",
         "amfl_list.go",
         "amfls_mutex.go",
         "apfl_mutex.go",
@@ -170,6 +179,9 @@ go_library(
         "save_restore.go",
         "unfree_set.go",
         "unwaste_set.go",
+    ],
+    imports = [
+        "gvisor.dev/gvisor/pkg/sentry/checkpoint",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [

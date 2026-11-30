@@ -472,13 +472,13 @@ func TestInitSyscallThreadPoolExhausted(t *testing.T) {
 func isFreed(mf *pgalloc.MemoryFile, fr memmap.FileRange) (freed bool) {
 	recoverArmed := true
 	defer func() {
-		if recoverArmed && recover() != nil { // Panic from `IncRef`, so the range was freed.
+		if recoverArmed && recover() != nil { // Panic from `PinPages`, so the range was freed.
 			freed = true
 		}
 	}()
-	mf.IncRef(fr, 0)
+	_ = mf.PinPages(fr, 0)
 	recoverArmed = false
-	mf.DecRef(fr)
+	mf.UnpinPages(fr)
 	return false
 }
 
@@ -499,10 +499,6 @@ func TestSyscallThreadDestroy(t *testing.T) {
 				t.Fatalf("cannot create memory file: %v", err)
 			}
 			defer mf.Destroy()
-			fr, err := mf.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
-			if err != nil {
-				t.Fatalf("cannot allocate the message: %v", err)
-			}
 			s := &subprocess{
 				memoryFile:      mf,
 				sysmsgStackPool: pool.Pool{Start: 0, Limit: 1},
@@ -515,10 +511,13 @@ func TestSyscallThreadDestroy(t *testing.T) {
 				subproc: s,
 				// The thread does not exist, so munmap in stub fails.
 				thread:        &thread{tgid: 1 << 30, tid: 1 << 30, sysmsgStackID: id},
-				stackRange:    fr,
 				stubAddr:      tc.stubAddr,
 				seccompNotify: atomicbitops.FromInt32(-1),
 			}
+			if err := st.stackRange.Allocate(mf, uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System}); err != nil {
+				t.Fatalf("cannot allocate the message: %v", err)
+			}
+			fr := st.stackRange.FileRange()
 			st.destroy()
 
 			if freed := isFreed(mf, fr); freed != tc.wantFreed {

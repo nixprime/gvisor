@@ -25,14 +25,14 @@
 //					kernel.TaskSet.mu
 //						mm.MemoryManager.activeMu
 //							Locks taken by memmap.Mappable.Translate
-//								platform.AddressSpace locks
-//									memmap.File locks
+//								memmap.File locks
+//									platform.AddressSpace locks
 //					mm.aioManager.mu
 //						mm.AIOContext.mu
 //
 // Only mm.MemoryManager.Fork is permitted to lock mm.MemoryManager.activeMu in
-// multiple mm.MemoryManagers, as it does so in a well-defined order (parent
-// first, then the new child).
+// multiple mm.MemoryManagers simultaneously, as it does so in a well-defined
+// order (parent first, then the new child).
 package mm
 
 import (
@@ -442,9 +442,16 @@ type pma struct {
 	// Invariant: If huge == true, then private == true.
 	huge bool
 
+	// fileReadOnly is true if this pma is read-only due to a call to
+	// MemoryManager.BeginFileMappingReadOnly or a readOnly return from
+	// memmap.File.AddFileMapping.
+	fileReadOnly bool
+
 	// If internalMappings is not empty, it is the cached return value of
-	// file.MapInternal for the memmap.FileRange mapped by this pma.
-	internalMappings safemem.BlockSeq `state:"nosave"`
+	// file.MapInternal for the memmap.FileRange mapped by this pma, and
+	// internalMappingsAT is the AccessType passed to that call.
+	internalMappingsAT hostarch.AccessType `state:"nosave"`
+	internalMappings   safemem.BlockSeq    `state:"nosave"`
 }
 
 type invalidateArgs struct {

@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safecopy"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -46,6 +47,8 @@ func (mm *MemoryManager) existingPMAsLocked(ar hostarch.AddrRange, at hostarch.A
 	}
 
 	first := mm.pmas.FindSegment(ar.Start)
+	ioAT := at
+	ioAT.Execute = false
 	pseg := first
 	for pseg.Ok() {
 		pma := pseg.ValuePtr()
@@ -53,10 +56,10 @@ func (mm *MemoryManager) existingPMAsLocked(ar hostarch.AddrRange, at hostarch.A
 		if ignorePermissions {
 			perms = pma.maxPerms
 		}
-		if !perms.SupersetOf(at) {
+		if !perms.SupersetOf(at) || (pma.fileReadOnly && at.Write) {
 			return pmaIterator{}
 		}
-		if needInternalMappings && pma.internalMappings.IsEmpty() && !pseg.internalMappingsUncached() {
+		if needInternalMappings && (pma.internalMappings.IsEmpty() || !pma.internalMappingsAT.SupersetOf(ioAT)) && !pseg.internalMappingsUncached() {
 			return pmaIterator{}
 		}
 
@@ -344,7 +347,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							allocOpts.Mode = pgalloc.AllocateCallerIndirectCommit
 						}
 					}
-					fr, err := mm.mf.Allocate(uint64(allocAR.Length()), allocOpts)
+					fr, err := mm.mf.Allocate(mm, memmap.Uint64Range{uint64(allocAR.Start), uint64(allocAR.End)}, vma.maxPerms, allocOpts)
 					if err != nil {
 						return pstart, pgap, err
 					}
@@ -410,7 +413,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							newpma.needCOW = true
 						}
 						mm.addRSSLocked(newpmaAR)
-						t.File.IncRef(t.FileRange(), memCgID)
+						newpma.fileReadOnly = t.File.AddFileMapping(mm, memmap.Uint64Range{uint64(newpmaAR.Start), uint64(newpmaAR.End)}, t.Offset, newpma.maxPerms, memCgID)
 						// This is valid because memmap.Mappable.Translate is
 						// required to return Translations in increasing
 						// Translation.Source order.
@@ -476,14 +479,14 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 					}
 					// Get internal mappings from the pma to copy from.
-					ims, err := pseg.getInternalMappingsLocked(copyAR)
+					ims, err := pseg.getInternalMappingsLocked(copyAR, hostarch.Read)
 					if err != nil {
 						return pstart, pseg.PrevGap(), err
 					}
 					// Copy contents.
 					huge := mm.mf.HugepagesEnabled() && copyAR.IsHugePageAligned()
 					reader := safemem.BlockSeqReader{Blocks: ims}
-					fr, err := mm.mf.Allocate(uint64(copyAR.Length()), pgalloc.AllocOpts{
+					fr, err := mm.mf.Allocate(mm, memmap.Uint64Range{uint64(copyAR.Start), uint64(copyAR.End)}, vma.maxPerms, pgalloc.AllocOpts{
 						Kind:       usage.Anonymous,
 						MemCgID:    memCgID,
 						Mode:       pgalloc.AllocateAndWritePopulate,
@@ -510,7 +513,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					}
 					oldpma = pseg.ValuePtr()
 					unmapAR = joinAddrRanges(unmapAR, copyAR)
-					pfdrs = appendPendingFileDecRef(pfdrs, oldpma.file, pseg.fileRange())
+					pfdrs = appendPendingFileDecRef(pfdrs, oldpma.file, mm, memmap.Uint64Range{uint64(copyAR.Start), uint64(copyAR.End)}, oldpma.off)
 					oldpma.file = mm.mf
 					oldpma.off = fr.Start
 					oldpma.translatePerms = hostarch.AnyAccess
@@ -519,7 +522,9 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					oldpma.needCOW = false
 					oldpma.private = true
 					oldpma.huge = huge
+					oldpma.fileReadOnly = false
 					oldpma.internalMappings = safemem.BlockSeq{}
+					oldpma.internalMappingsAT = hostarch.NoAccess
 					// Try to merge the pma with its neighbors.
 					if prev := pseg.PrevSegment(); prev.Ok() {
 						if merged := mm.pmas.Merge(prev, pseg); merged.Ok() {
@@ -570,8 +575,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					transMR := memmap.MappableRange{ts[0].Source.Start, ts[len(ts)-1].Source.End}
 					transAR := vseg.addrRangeOf(transMR)
 					pseg = mm.pmas.Isolate(pseg, transAR)
-					unmapAR = joinAddrRanges(unmapAR, transAR)
-					pfdrs = appendPendingFileDecRef(pfdrs, pseg.ValuePtr().file, pseg.fileRange())
+					oldFile := pseg.ValuePtr().file
+					oldOff := pseg.ValuePtr().off
+					mm.unmapASLocked(joinAddrRanges(unmapAR, transAR))
+					unmapAR = hostarch.AddrRange{}
+					oldFile.RemoveFileMapping(mm, memmap.Uint64Range{uint64(transAR.Start), uint64(transAR.End)}, oldOff)
 					pgap = mm.pmas.Remove(pseg)
 					pstart = pmaIterator{} // iterators invalidated
 					for _, t := range ts {
@@ -588,7 +596,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							newpma.maxPerms.Write = false
 							newpma.needCOW = true
 						}
-						t.File.IncRef(t.FileRange(), memCgID)
+						newpma.fileReadOnly = t.File.AddFileMapping(mm, memmap.Uint64Range{uint64(newpmaAR.Start), uint64(newpmaAR.End)}, t.Offset, newpma.maxPerms, memCgID)
 						pseg = mm.pmas.Insert(pgap, newpmaAR, newpma)
 						pgap = pseg.NextGap()
 					}
@@ -715,7 +723,7 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 			if !didUnmapAS {
 				// Unmap all of ar, not just pseg.Range(), to minimize host
 				// syscalls. AddressSpace mappings must be removed before
-				// pma.file.DecRef().
+				// pma.file.RemoveFileMapping().
 				//
 				// Note that we do more than just ar here, and extrapolate
 				// to the end of any previous region that we may have mapped.
@@ -740,10 +748,138 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 				didUnmapAS = true
 			}
 			mm.removeRSSLocked(pseg.Range())
-			pma.file.DecRef(pseg.fileRange())
+			pma.file.RemoveFileMapping(mm, memmap.Uint64Range{uint64(pseg.Start()), uint64(pseg.End())}, pma.off)
 			pseg = mm.pmas.Remove(pseg).NextSegment()
 		} else {
 			pseg = pseg.NextSegment()
+		}
+	}
+}
+
+// BeginFileMappingReadOnly implements memmap.FileMappingSpace.BeginFileMappingReadOnly.
+//
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) BeginFileMappingReadOnly(mr memmap.Uint64Range, f memmap.File, fr memmap.FileRange) error {
+	ar := hostarch.AddrRange{Start: hostarch.Addr(mr.Start), End: hostarch.Addr(mr.End)}
+	if checkInvariants {
+		if !mr.WellFormed() || mr.Length() == 0 || !fr.WellFormed() || mr.Length() != fr.Length() || !ar.WellFormed() || !ar.IsPageAligned() {
+			panic(fmt.Sprintf("invalid BeginFileMappingReadOnly(%v, %T, %v)", mr, f, fr))
+		}
+	}
+
+	var firstRemapAR hostarch.AddrRange
+	var moreRemapARs []hostarch.AddrRange
+	addRemapAR := func(r hostarch.AddrRange) {
+		if firstRemapAR.Length() == 0 {
+			firstRemapAR = r
+		} else if len(moreRemapARs) == 0 && firstRemapAR.End == r.Start {
+			firstRemapAR.End = r.End
+		} else if len(moreRemapARs) > 0 && moreRemapARs[len(moreRemapARs)-1].End == r.Start {
+			moreRemapARs[len(moreRemapARs)-1].End = r.End
+		} else {
+			moreRemapARs = append(moreRemapARs, r)
+		}
+	}
+
+	mm.activeMu.Lock()
+	var isolated bool
+	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
+		segAR := pseg.Range().Intersect(ar)
+		pma := pseg.ValuePtr()
+		if pma.file != f || pseg.fileRangeOf(segAR).Start != fr.Start+uint64(segAR.Start-ar.Start) {
+			continue
+		}
+		pseg = mm.pmas.Isolate(pseg, ar)
+		isolated = true
+		pma = pseg.ValuePtr()
+		pma.fileReadOnly = true
+		pma.internalMappingsAT.Write = false
+		if pma.effectivePerms.Write && !pma.needCOW {
+			addRemapAR(pseg.Range())
+		}
+	}
+	if isolated {
+		mm.pmas.MergeInsideRange(ar)
+		mm.pmas.MergeOutsideRange(ar)
+	}
+	if firstRemapAR.Length() == 0 || mm.as == nil {
+		mm.activeMu.Unlock()
+		return nil
+	}
+	mm.activeMu.DowngradeLock()
+	defer mm.activeMu.RUnlock()
+	if err := mm.mapASLocked(context.Background(), mm.pmas.LowerBoundSegment(firstRemapAR.Start), firstRemapAR, false /* forWrite */, memmap.PlatformEffectPopulate); err != nil {
+		return err
+	}
+	for _, remapAR := range moreRemapARs {
+		if err := mm.mapASLocked(context.Background(), mm.pmas.LowerBoundSegment(remapAR.Start), remapAR, false /* forWrite */, memmap.PlatformEffectPopulate); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EndFileMappingReadOnly implements memmap.FileMappingSpace.EndFileMappingReadOnly.
+//
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) EndFileMappingReadOnly(mr memmap.Uint64Range, f memmap.File, fr memmap.FileRange) {
+	ar := hostarch.AddrRange{Start: hostarch.Addr(mr.Start), End: hostarch.Addr(mr.End)}
+	if checkInvariants {
+		if !mr.WellFormed() || mr.Length() == 0 || !fr.WellFormed() || mr.Length() != fr.Length() || !ar.WellFormed() || !ar.IsPageAligned() {
+			panic(fmt.Sprintf("invalid EndFileMappingReadOnly(%v, %T, %v)", mr, f, fr))
+		}
+	}
+
+	var firstRemapAR hostarch.AddrRange
+	var moreRemapARs []hostarch.AddrRange
+	addRemapAR := func(r hostarch.AddrRange) {
+		if firstRemapAR.Length() == 0 {
+			firstRemapAR = r
+		} else if len(moreRemapARs) == 0 && firstRemapAR.End == r.Start {
+			firstRemapAR.End = r.End
+		} else if len(moreRemapARs) > 0 && moreRemapARs[len(moreRemapARs)-1].End == r.Start {
+			moreRemapARs[len(moreRemapARs)-1].End = r.End
+		} else {
+			moreRemapARs = append(moreRemapARs, r)
+		}
+	}
+
+	mm.activeMu.Lock()
+	var isolated bool
+	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
+		segAR := pseg.Range().Intersect(ar)
+		pma := pseg.ValuePtr()
+		if pma.file != f || pseg.fileRangeOf(segAR).Start != fr.Start+uint64(segAR.Start-ar.Start) {
+			continue
+		}
+		pseg = mm.pmas.Isolate(pseg, ar)
+		isolated = true
+		pma = pseg.ValuePtr()
+		pma.fileReadOnly = false
+		pma.internalMappings = safemem.BlockSeq{}
+		pma.internalMappingsAT = hostarch.NoAccess
+		if pma.effectivePerms.Any() {
+			addRemapAR(pseg.Range())
+		}
+	}
+	if isolated {
+		mm.pmas.MergeInsideRange(ar)
+		mm.pmas.MergeOutsideRange(ar)
+	}
+	if firstRemapAR.Length() == 0 || mm.as == nil {
+		mm.activeMu.Unlock()
+		return
+	}
+	mm.activeMu.DowngradeLock()
+	defer mm.activeMu.RUnlock()
+	if err := mm.mapASLocked(context.Background(), mm.pmas.LowerBoundSegment(firstRemapAR.Start), firstRemapAR, false /* forWrite */, memmap.PlatformEffectPopulate); err != nil {
+		log.Warningf("mm.MemoryManager.EndFileMappingReadOnly: failed to remap %v: %v; unmapping instead", firstRemapAR, err)
+		mm.unmapASLocked(firstRemapAR)
+	}
+	for _, remapAR := range moreRemapARs {
+		if err := mm.mapASLocked(context.Background(), mm.pmas.LowerBoundSegment(remapAR.Start), remapAR, false /* forWrite */, memmap.PlatformEffectPopulate); err != nil {
+			log.Warningf("mm.MemoryManager.EndFileMappingReadOnly: failed to remap %v: %v; unmapping instead", remapAR, err)
+			mm.unmapASLocked(remapAR)
 		}
 	}
 }
@@ -767,13 +903,15 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at hostarch.AccessType, ignorePermissions bool) ([]PinnedRange, error) {
+func (mm *MemoryManager) Pin(ctx context.Context, origAR hostarch.AddrRange, at hostarch.AccessType, ignorePermissions bool) ([]PinnedRange, error) {
 	if checkInvariants {
-		if !ar.WellFormed() || ar.Length() == 0 || !ar.IsPageAligned() {
-			panic(fmt.Sprintf("invalid ar: %v", ar))
+		if !origAR.WellFormed() || origAR.Length() == 0 || !origAR.IsPageAligned() {
+			panic(fmt.Sprintf("invalid ar: %v", origAR))
 		}
 	}
 
+retry:
+	ar := origAR
 	// Ensure that we have usable vmas.
 	mm.mappingMu.RLock()
 	vseg, vend, verr := mm.getVMAsLocked(ctx, ar, at, ignorePermissions)
@@ -805,7 +943,18 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 		psar := pseg.Range().Intersect(ar)
 		f := pseg.ValuePtr().file
 		fr := pseg.fileRangeOf(psar)
-		f.IncRef(fr, memCgID)
+		if err := f.PinPages(fr, memCgID); err != nil {
+			pmaFR := pseg.fileRange()
+			mm.activeMu.Unlock()
+			Unpin(prs)
+			if _, ok := err.(memmap.CallMakeFileMappingsWritableError); ok {
+				if err := f.MakeFileMappingsWritable(fr, pmaFR); err != nil {
+					return nil, err
+				}
+				goto retry
+			}
+			return nil, err
+		}
 		prs = append(prs, PinnedRange{
 			Source: psar,
 			File:   f,
@@ -842,7 +991,7 @@ func (pr PinnedRange) FileRange() memmap.FileRange {
 // Unpin releases the reference held by prs.
 func Unpin(prs []PinnedRange) {
 	for i := range prs {
-		prs[i].File.DecRef(prs[i].FileRange())
+		prs[i].File.UnpinPages(prs[i].FileRange())
 	}
 }
 
@@ -895,10 +1044,17 @@ func (mm *MemoryManager) movePMAsLocked(oldAR, newAR hostarch.AddrRange) {
 	for i := range movedPMAs {
 		mpma := &movedPMAs[i]
 		pmaNewAR := hostarch.AddrRange{mpma.oldAR.Start + off, mpma.oldAR.End + off}
+		if mpma.pma.file.AddFileMapping(mm, memmap.Uint64Range{uint64(pmaNewAR.Start), uint64(pmaNewAR.End)}, mpma.pma.off, mpma.pma.maxPerms, 0) {
+			mpma.pma.fileReadOnly = true
+		}
 		pgap = mm.pmas.Insert(pgap, pmaNewAR, mpma.pma).NextGap()
 	}
 
 	mm.unmapASLocked(oldAR)
+	for i := range movedPMAs {
+		mpma := &movedPMAs[i]
+		mpma.pma.file.RemoveFileMapping(mm, memmap.Uint64Range{uint64(mpma.oldAR.Start), uint64(mpma.oldAR.End)}, mpma.pma.off)
+	}
 }
 
 // internalMappingsLocked returns internal mappings for addresses in ar.
@@ -911,7 +1067,7 @@ func (mm *MemoryManager) movePMAsLocked(oldAR, newAR hostarch.AddrRange) {
 //   - pseg.Range().Contains(ar.Start).
 //
 // +checklocksread:mm.activeMu
-func (mm *MemoryManager) internalMappingsLocked(pseg pmaIterator, ar hostarch.AddrRange) (safemem.BlockSeq, error) {
+func (mm *MemoryManager) internalMappingsLocked(pseg pmaIterator, ar hostarch.AddrRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
 	if checkInvariants {
 		if !ar.WellFormed() || ar.Length() == 0 {
 			panic(fmt.Sprintf("invalid ar: %v", ar))
@@ -924,12 +1080,12 @@ func (mm *MemoryManager) internalMappingsLocked(pseg pmaIterator, ar hostarch.Ad
 	if ar.End <= pseg.End() {
 		// Since only one pma is involved, we can return its internal mappings
 		// directly, avoiding a slice allocation.
-		return pseg.internalMappingsOfLocked(ar)
+		return pseg.internalMappingsOfLocked(ar, at)
 	}
 
 	var ims []safemem.Block
 	for {
-		pims, err := pseg.internalMappingsOfLocked(pseg.Range().Intersect(ar))
+		pims, err := pseg.internalMappingsOfLocked(pseg.Range().Intersect(ar), at)
 		if err != nil {
 			return safemem.BlockSeq{}, err
 		}
@@ -951,14 +1107,14 @@ func (mm *MemoryManager) internalMappingsLocked(pseg pmaIterator, ar hostarch.Ad
 // in ars.
 //
 // +checklocksread:mm.activeMu
-func (mm *MemoryManager) vecInternalMappingsLocked(ars hostarch.AddrRangeSeq) (safemem.BlockSeq, error) {
+func (mm *MemoryManager) vecInternalMappingsLocked(ars hostarch.AddrRangeSeq, at hostarch.AccessType) (safemem.BlockSeq, error) {
 	var ims []safemem.Block
 	for ; !ars.IsEmpty(); ars = ars.Tail() {
 		ar := ars.Head()
 		if ar.Length() == 0 {
 			continue
 		}
-		pims, err := mm.internalMappingsLocked(mm.pmas.FindSegment(ar.Start), ar)
+		pims, err := mm.internalMappingsLocked(mm.pmas.FindSegment(ar.Start), ar, at)
 		if err != nil {
 			return safemem.BlockSeq{}, err
 		}
@@ -1002,6 +1158,7 @@ func (pmaSetFunctions) MaxKey() hostarch.Addr {
 func (pmaSetFunctions) ClearValue(pma *pma) {
 	pma.file = nil
 	pma.internalMappings = safemem.BlockSeq{}
+	pma.internalMappingsAT = hostarch.NoAccess
 }
 
 func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.AddrRange, pma2 pma) (pma, bool) {
@@ -1012,7 +1169,8 @@ func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.Addr
 		pma1.maxPerms != pma2.maxPerms ||
 		pma1.needCOW != pma2.needCOW ||
 		pma1.private != pma2.private ||
-		pma1.huge != pma2.huge {
+		pma1.huge != pma2.huge ||
+		pma1.fileReadOnly != pma2.fileReadOnly {
 		return pma{}, false
 	}
 
@@ -1020,6 +1178,7 @@ func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.Addr
 	// them requires an allocation and getting them again from the
 	// memmap.File might not.
 	pma1.internalMappings = safemem.BlockSeq{}
+	pma1.internalMappingsAT = hostarch.NoAccess
 	return pma1, true
 }
 
@@ -1058,40 +1217,22 @@ func (mm *MemoryManager) findOrSeekPrevUpperBoundPMA(addr hostarch.Addr, pgap pm
 	return mm.pmas.UpperBoundSegment(addr)
 }
 
-// getInternalMappingsLocked returns internal mappings for addresses in ar.
-// Unless pseg.internalMappingsUncached(), it caches internal mappings for the
-// whole pma in pseg.ValuePtr().internalMappings. The generated iterator
-// identifies a set node and index, not its MemoryManager, so checklocks cannot
-// name the owning mutex.
+// getInternalMappingsLocked returns internal mappings for addresses in ar
+// permitting at. When possible, it caches internal mappings for the whole pma
+// in pseg.ValuePtr().internalMappings. The generated iterator identifies a set
+// node and index, not its MemoryManager, so checklocks cannot name the owning
+// mutex.
 //
 // Preconditions:
 //   - The owning MemoryManager's activeMu is held for writing.
 //   - pseg.Range().IsSupersetOf(ar).
 //   - ar.Length() != 0.
-func (pseg pmaIterator) getInternalMappingsLocked(ar hostarch.AddrRange) (safemem.BlockSeq, error) {
+func (pseg pmaIterator) getInternalMappingsLocked(ar hostarch.AddrRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
 	pma := pseg.ValuePtr()
-	if pma.internalMappings.IsEmpty() && !pseg.internalMappingsUncached() {
-		ims, err := pseg.internalMappingsOfLocked(pseg.Range())
-		if err != nil {
-			return safemem.BlockSeq{}, err
-		}
-		pma.internalMappings = ims
-	}
-	return pseg.internalMappingsOfLocked(ar)
-}
-
-// internalMappingsOfLocked returns internal mappings for addresses in ar,
-// from pseg.ValuePtr().internalMappings if it is non-empty and from
-// memmap.File.MapInternal otherwise.
-//
-// Preconditions:
-//   - The owning MemoryManager's activeMu is locked.
-//   - pseg.Range().IsSupersetOf(ar).
-//   - ar.Length() != 0.
-func (pseg pmaIterator) internalMappingsOfLocked(ar hostarch.AddrRange) (safemem.BlockSeq, error) {
-	pma := pseg.ValuePtr()
-	if !pma.internalMappings.IsEmpty() {
-		return pma.internalMappings.DropFirst64(uint64(ar.Start - pseg.Start())).TakeFirst64(uint64(ar.Length())), nil
+	ioAT := at
+	ioAT.Execute = false
+	if !pma.internalMappings.IsEmpty() && pma.internalMappingsAT.SupersetOf(ioAT) {
+		return pseg.cachedInternalMappingsOfRLocked(ar), nil
 	}
 	// This must use maxPerms (instead of perms) because some permission
 	// constraints are only visible to vmas; for example, mappings of read-only
@@ -1100,17 +1241,85 @@ func (pseg pmaIterator) internalMappingsOfLocked(ar hostarch.AddrRange) (safemem
 	perms := pma.maxPerms
 	// We will never execute application code through an internal mapping.
 	perms.Execute = false
-	return pma.file.MapInternal(pseg.fileRangeOf(ar), perms)
+	if pma.needCOW || (pma.fileReadOnly && !ioAT.Write) {
+		perms.Write = false
+	}
+	reqFR := pseg.fileRangeOf(ar)
+	optFR := pseg.fileRange()
+	start, bs, err := pma.file.MapInternal(reqFR, optFR, perms)
+	if _, ok := err.(memmap.CallMakeFileMappingsWritableError); ok {
+		if !ioAT.Write {
+			perms.Write = false
+			start, bs, err = pma.file.MapInternal(reqFR, optFR, perms)
+		} else {
+			pageMask := uint64(hostarch.PageSize - 1)
+			alignedReqFR := memmap.FileRange{
+				Start: reqFR.Start &^ pageMask,
+				End:   (reqFR.End + pageMask) &^ pageMask,
+			}
+			return safemem.BlockSeq{}, makeWritableError{
+				file:     pma.file,
+				required: alignedReqFR,
+				optional: optFR,
+			}
+		}
+	}
+	if !bs.IsEmpty() {
+		if start == optFR.Start && bs.NumBytes() == optFR.Length() {
+			pma.internalMappings = bs
+			pma.internalMappingsAT = perms
+		}
+		bs = bs.DropFirst64(reqFR.Start - start)
+		if bs.NumBytes() > reqFR.Length() {
+			bs = bs.TakeFirst64(reqFR.Length())
+		}
+	}
+	return bs, err
 }
 
-// internalMappingsUncached returns true if internal mappings for pseg should
-// not be cached, so that each access waits only for async page loading of the
-// pages it accesses rather than of the whole pma. Uncached internal mappings
-// do not mutate the pma, so they only require activeMu to be locked for
-// reading.
+// cachedInternalMappingsOfRLocked returns internal mappings for addresses in
+// ar from pseg.ValuePtr().internalMappings.
+//
+// Preconditions:
+//   - The owning MemoryManager's activeMu is locked.
+//   - !pseg.ValuePtr().internalMappings.IsEmpty().
+//   - pseg.Range().IsSupersetOf(ar).
+//   - ar.Length() != 0.
+func (pseg pmaIterator) cachedInternalMappingsOfRLocked(ar hostarch.AddrRange) safemem.BlockSeq {
+	pma := pseg.ValuePtr()
+	return pma.internalMappings.DropFirst64(uint64(ar.Start - pseg.Start())).TakeFirst64(uint64(ar.Length()))
+}
+
+// internalMappingsOfLocked returns internal mappings for addresses in ar
+// permitting at, from pseg.ValuePtr().internalMappings if cached and from
+// memmap.File.MapInternal otherwise.
+//
+// Preconditions:
+//   - The owning MemoryManager's activeMu is locked.
+//   - pseg.Range().IsSupersetOf(ar).
+//   - ar.Length() != 0.
+func (pseg pmaIterator) internalMappingsOfLocked(ar hostarch.AddrRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+	pma := pseg.ValuePtr()
+	ioAT := at
+	ioAT.Execute = false
+	if !pma.internalMappings.IsEmpty() && pma.internalMappingsAT.SupersetOf(ioAT) {
+		return pseg.cachedInternalMappingsOfRLocked(ar), nil
+	}
+	reqFR := pseg.fileRangeOf(ar)
+	start, bs, err := pma.file.MapInternal(reqFR, reqFR, ioAT)
+	if err != nil {
+		return safemem.BlockSeq{}, err
+	}
+	return bs.DropFirst64(reqFR.Start - start).TakeFirst64(reqFR.Length()), nil
+}
+
+// internalMappingsUncached returns true if internal mappings for pseg may not
+// be cacheable across the whole pma due to async page loading, so callers
+// holding activeMu for reading should obtain uncached mappings for only the
+// accessed range rather than taking activeMu for writing.
 func (pseg pmaIterator) internalMappingsUncached() bool {
 	mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile)
-	return ok && mf.IsAsyncLoading() && pseg.Range().Length() > asyncLoadMapUnit
+	return ok && mf.IsAsyncLoading()
 }
 
 func (pseg pmaIterator) fileRange() memmap.FileRange {
@@ -1164,15 +1373,17 @@ func joinAddrRanges(ar1, ar2 hostarch.AddrRange) hostarch.AddrRange {
 	return ar
 }
 
-// pendingFileDecRefs accumulates released memmap.FileRange references so that
-// calls to memmap.File.DecRef() can occur without holding locks.
+// pendingFileDecRefs accumulates removed memmap.File mappings so that calls to
+// memmap.File.RemoveFileMapping() can occur without holding locks.
 type pendingFileDecRefs struct {
 	slice []pendingFileDecRef
 }
 
 type pendingFileDecRef struct {
-	file memmap.File
-	fr   memmap.FileRange
+	file   memmap.File
+	fms    memmap.FileMappingSpace
+	mr     memmap.Uint64Range
+	offset uint64
 }
 
 var pendingFileDecRefsPool = sync.Pool{
@@ -1181,11 +1392,16 @@ var pendingFileDecRefsPool = sync.Pool{
 	},
 }
 
-func appendPendingFileDecRef(pfdrs *pendingFileDecRefs, file memmap.File, fr memmap.FileRange) *pendingFileDecRefs {
+func appendPendingFileDecRef(pfdrs *pendingFileDecRefs, file memmap.File, fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64) *pendingFileDecRefs {
 	if pfdrs == nil {
 		pfdrs = pendingFileDecRefsPool.Get().(*pendingFileDecRefs)
 	}
-	pfdrs.slice = append(pfdrs.slice, pendingFileDecRef{file, fr})
+	pfdrs.slice = append(pfdrs.slice, pendingFileDecRef{
+		file:   file,
+		fms:    fms,
+		mr:     mr,
+		offset: offset,
+	})
 	return pfdrs
 }
 
@@ -1200,8 +1416,9 @@ func (pfdrs *pendingFileDecRefs) Cleanup() {
 	}
 	for i := range pfdrs.slice {
 		pfdr := &pfdrs.slice[i]
-		pfdr.file.DecRef(pfdr.fr)
+		pfdr.file.RemoveFileMapping(pfdr.fms, pfdr.mr, pfdr.offset)
 		pfdr.file = nil // allow GC
+		pfdr.fms = nil  // allow GC
 	}
 	pfdrs.slice = pfdrs.slice[:0]
 	pendingFileDecRefsPool.Put(pfdrs)

@@ -33,26 +33,29 @@ type SpecialMappable struct {
 
 	SpecialMappableRefs
 
-	mf   *pgalloc.MemoryFile `state:"nosave"`
-	fr   memmap.FileRange
-	name string
+	alloc *pgalloc.MemoryFileAllocatedRange
+	name  string
 }
 
-// NewSpecialMappable returns a SpecialMappable that owns fr, which represents
-// offsets in mfp.MemoryFile() that contain the SpecialMappable's data. The
-// SpecialMappable will use the given name in /proc/[pid]/maps.
+// NewSpecialMappable returns a SpecialMappable that owns a newly-allocated
+// range of the given length in mf. The SpecialMappable will use the given name
+// in /proc/[pid]/maps.
 //
-// Preconditions: fr.Length() != 0.
-func NewSpecialMappable(name string, mf *pgalloc.MemoryFile, fr memmap.FileRange) *SpecialMappable {
-	m := SpecialMappable{mf: mf, fr: fr, name: name}
+// Preconditions: length != 0 and length must be page-aligned.
+func NewSpecialMappable(name string, mf *pgalloc.MemoryFile, length uint64, opts pgalloc.AllocOpts) (*SpecialMappable, error) {
+	alloc := &pgalloc.MemoryFileAllocatedRange{}
+	if err := alloc.Allocate(mf, length, opts); err != nil {
+		return nil, err
+	}
+	m := &SpecialMappable{alloc: alloc, name: name}
 	m.InitRefs()
-	return &m
+	return m, nil
 }
 
 // DecRef implements refs.RefCounter.DecRef.
 func (m *SpecialMappable) DecRef(ctx context.Context) {
 	m.SpecialMappableRefs.DecRef(func() {
-		m.mf.DecRef(m.fr)
+		m.alloc.Destroy()
 	})
 }
 
@@ -93,19 +96,20 @@ func (*SpecialMappable) CopyMapping(context.Context, memmap.MappingSpace, hostar
 
 // Translate implements memmap.Mappable.Translate.
 func (m *SpecialMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	fr := m.alloc.FileRange()
 	var err error
-	if required.End > m.fr.Length() {
-		if required.Start >= m.fr.Length() {
+	if required.End > fr.Length() {
+		if required.Start >= fr.Length() {
 			return nil, &memmap.BusError{linuxerr.EFAULT}
 		}
 		err = &memmap.BusError{linuxerr.EFAULT}
 	}
-	if source := optional.Intersect(memmap.MappableRange{0, m.fr.Length()}); source.Length() != 0 {
+	if source := optional.Intersect(memmap.MappableRange{0, fr.Length()}); source.Length() != 0 {
 		return []memmap.Translation{
 			{
 				Source: source,
-				File:   m.mf,
-				Offset: m.fr.Start + source.Start,
+				File:   m.alloc.MemoryFile(),
+				Offset: fr.Start + source.Start,
 				Perms:  hostarch.AnyAccess,
 			},
 		}, err
@@ -120,13 +124,18 @@ func (m *SpecialMappable) InvalidateUnsavable(ctx context.Context) error {
 	return nil
 }
 
-// FileRange returns the offsets into m.mf that stores the SpecialMappable's
-// contents.
+// AllocatedRange returns the MemoryFileAllocatedRange owned by m.
+func (m *SpecialMappable) AllocatedRange() *pgalloc.MemoryFileAllocatedRange {
+	return m.alloc
+}
+
+// FileRange returns the offsets into the underlying MemoryFile that store the
+// SpecialMappable's contents.
 func (m *SpecialMappable) FileRange() memmap.FileRange {
-	return m.fr
+	return m.alloc.FileRange()
 }
 
 // Length returns the length of the SpecialMappable.
 func (m *SpecialMappable) Length() uint64 {
-	return m.fr.Length()
+	return m.alloc.FileRange().Length()
 }

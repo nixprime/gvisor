@@ -133,15 +133,6 @@ func New(deviceFile *fd.FD, config Config) (*KVM, error) {
 	}, nil
 }
 
-// MapUnit implements platform.Platform.MapUnit.
-func (*KVM) MapUnit() uint64 {
-	// We greedily creates PTEs in MapFile, so extremely large mappings can
-	// be expensive. Not _that_ expensive since we allow super pages, but
-	// even though can get out of hand if you're creating multi-terabyte
-	// mappings. For this reason, we limit mappings to an arbitrary 16MB.
-	return 16 << 20
-}
-
 // MinUserAddress returns the lowest available address.
 func (*KVM) MinUserAddress() hostarch.Addr {
 	return hostarch.Addr(hostarch.PageSize)

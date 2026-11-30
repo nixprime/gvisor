@@ -15,12 +15,10 @@
 package kernel
 
 import (
-	"context"
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
-	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
@@ -68,9 +66,9 @@ type vdsoParams struct {
 //
 // +stateify savable
 type VDSOParamPage struct {
-	// The parameter page is fr, allocated from mf.
-	mf *pgalloc.MemoryFile `state:"nosave"`
-	fr memmap.FileRange
+	// The parameter page begins at offset within alloc.
+	alloc  *pgalloc.MemoryFileAllocatedRange
+	offset uint64
 
 	// seq is the current sequence count written to the page.
 	//
@@ -89,38 +87,33 @@ type VDSOParamPage struct {
 	copyScratchBuffer []byte
 }
 
-// afterLoad is invoked by stateify.
-func (v *VDSOParamPage) afterLoad(ctx context.Context) {
-	v.mf = pgalloc.MemoryFileFromContext(ctx)
-}
-
 // NewVDSOParamPage returns a VDSOParamPage.
 //
 // Preconditions:
-//   - fr is the range, within a page allocated from mf, at which the VDSO
-//     reads its parameters (see loader.VDSO.ParamsFileRange). VDSOParamPage
-//     does not take ownership of fr; it must remain allocated for the
-//     lifetime of the VDSOParamPage.
-//   - VDSOParamPage must be the only writer to fr.
-//   - mf.MapInternal(fr) must return a single safemem.Block.
-func NewVDSOParamPage(mf *pgalloc.MemoryFile, fr memmap.FileRange) *VDSOParamPage {
+//   - offset is the byte offset within alloc at which the VDSO reads its
+//     parameters (see loader.VDSO.ParamsOffset). VDSOParamPage does not take
+//     ownership of alloc; it must remain allocated for the lifetime of the
+//     VDSOParamPage.
+//   - VDSOParamPage must be the only writer to alloc.
+//   - alloc's internal mapping from offset must fit within a single
+//     safemem.Block.
+func NewVDSOParamPage(alloc *pgalloc.MemoryFileAllocatedRange, offset uint64) *VDSOParamPage {
 	return &VDSOParamPage{
-		mf:                mf,
-		fr:                fr,
+		alloc:             alloc,
+		offset:            offset,
 		copyScratchBuffer: make([]byte, (*vdsoParams)(nil).SizeBytes()),
 	}
 }
 
-// access returns a mapping of the param page.
-func (v *VDSOParamPage) access() (safemem.Block, error) {
-	bs, err := v.mf.MapInternal(v.fr, hostarch.ReadWrite)
-	if err != nil {
-		return safemem.Block{}, err
-	}
-	if bs.NumBlocks() != 1 {
-		panic(fmt.Sprintf("Multiple blocks (%d) in VDSO param BlockSeq", bs.NumBlocks()))
-	}
-	return bs.Head(), nil
+// withAccess invokes fn with a mapping of the param page permitting at.
+func (v *VDSOParamPage) withAccess(at hostarch.AccessType, fn func(safemem.Block) error) error {
+	return v.alloc.WithInternalMappings(at, func(bs safemem.BlockSeq) error {
+		bs = bs.DropFirst64(v.offset)
+		if bs.NumBlocks() != 1 {
+			panic(fmt.Sprintf("Multiple blocks (%d) in VDSO param BlockSeq", bs.NumBlocks()))
+		}
+		return fn(bs.Head())
+	})
 }
 
 // incrementSeq increments the sequence counter in the param page.
@@ -144,32 +137,28 @@ func (v *VDSOParamPage) incrementSeq(paramPage safemem.Block) error {
 // Write starts a write block, calls f to get the new parameters, writes
 // out the new parameters, then ends the write block.
 func (v *VDSOParamPage) Write(f func() vdsoParams) error {
-	paramPage, err := v.access()
-	if err != nil {
-		return err
-	}
-
-	// Write begin.
-	next := v.seq + 1
-	if next%2 != 1 {
-		panic("Out-of-order sequence count")
-	}
-
-	err = v.incrementSeq(paramPage)
-	if err != nil {
-		return err
-	}
-
-	// Get the new params.
+	// Compute the new params before acquiring alloc's internal mapping lock.
 	p := f()
-	buf := v.copyScratchBuffer[:p.SizeBytes()]
-	p.MarshalUnsafe(buf)
+	return v.withAccess(hostarch.ReadWrite, func(paramPage safemem.Block) error {
+		// Write begin.
+		next := v.seq + 1
+		if next%2 != 1 {
+			panic("Out-of-order sequence count")
+		}
 
-	// Skip the sequence counter.
-	if _, err := safemem.Copy(paramPage.DropFirst(8), safemem.BlockFromSafeSlice(buf)); err != nil {
-		panic(fmt.Sprintf("Unable to get set VDSO parameters: %v", err))
-	}
+		if err := v.incrementSeq(paramPage); err != nil {
+			return err
+		}
 
-	// Write end.
-	return v.incrementSeq(paramPage)
+		buf := v.copyScratchBuffer[:p.SizeBytes()]
+		p.MarshalUnsafe(buf)
+
+		// Skip the sequence counter.
+		if _, err := safemem.Copy(paramPage.DropFirst(8), safemem.BlockFromSafeSlice(buf)); err != nil {
+			panic(fmt.Sprintf("Unable to get set VDSO parameters: %v", err))
+		}
+
+		// Write end.
+		return v.incrementSeq(paramPage)
+	})
 }

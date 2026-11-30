@@ -26,7 +26,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/util"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/eventfd"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
-	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 )
 
@@ -89,7 +88,8 @@ func gasketMapBufferIoctl(ctx context.Context, t *kernel.Task, hostFd int32, fd 
 	}
 	sentryAddr := uintptr(m)
 	for _, pr := range prs {
-		ims, err := pr.File.MapInternal(memmap.FileRange{pr.Offset, pr.Offset + uint64(pr.Source.Length())}, hostarch.ReadWrite)
+		fr := pr.FileRange()
+		_, ims, err := pr.File.MapInternal(fr, fr, hostarch.ReadWrite)
 		if err != nil {
 			return 0, err
 		}

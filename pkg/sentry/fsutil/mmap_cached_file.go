@@ -151,8 +151,34 @@ func (f *MmapCachedFile) MappableRelease() {
 	}
 }
 
-// IncRef implements memmap.File.IncRef.
-func (f *MmapCachedFile) IncRef(fr memmap.FileRange, memCgID uint32) {
+// AddFileMapping implements memmap.File.AddFileMapping.
+func (f *MmapCachedFile) AddFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64, at hostarch.AccessType, memCgID uint32) bool {
+	f.incRef(memmap.FileRange{offset, offset + mr.Length()}, memCgID)
+	return false
+}
+
+// RemoveFileMapping implements memmap.File.RemoveFileMapping.
+func (f *MmapCachedFile) RemoveFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64) {
+	f.decRef(memmap.FileRange{offset, offset + mr.Length()})
+}
+
+// PinPages implements memmap.File.PinPages.
+func (f *MmapCachedFile) PinPages(fr memmap.FileRange, memCgID uint32) error {
+	f.incRef(fr, memCgID)
+	return nil
+}
+
+// UnpinPages implements memmap.File.UnpinPages.
+func (f *MmapCachedFile) UnpinPages(fr memmap.FileRange) {
+	f.decRef(fr)
+}
+
+// MakeFileMappingsWritable implements memmap.File.MakeFileMappingsWritable.
+func (f *MmapCachedFile) MakeFileMappingsWritable(required, optional memmap.FileRange) error {
+	return nil
+}
+
+func (f *MmapCachedFile) incRef(fr memmap.FileRange, memCgID uint32) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	f.incRefUnaccounted(fr)
@@ -201,8 +227,7 @@ func (f *MmapCachedFile) incRefUnaccounted(fr memmap.FileRange) {
 	}
 }
 
-// DecRef implements memmap.File.DecRef.
-func (f *MmapCachedFile) DecRef(fr memmap.FileRange) {
+func (f *MmapCachedFile) decRef(fr memmap.FileRange) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	f.decRefUnaccounted(fr)
@@ -309,23 +334,28 @@ func (f *MmapCachedFile) retainOldMappingLocked(chunkStart uint64, addr uintptr)
 }
 
 // MapInternal implements memmap.File.MapInternal.
-func (f *MmapCachedFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+func (f *MmapCachedFile) MapInternal(required, optional memmap.FileRange, at hostarch.AccessType) (uint64, safemem.BlockSeq, error) {
+	fr := optional
 	chunks := ((fr.End + chunkMask()) >> chunkShift()) - (fr.Start >> chunkShift())
 	f.mapsMu.Lock()
 	defer f.mapsMu.Unlock()
 	if chunks == 1 {
 		// Avoid an unnecessary slice allocation.
 		var seq safemem.BlockSeq
-		err := f.forEachMappingBlockLocked(fr, at.Write, func(b safemem.Block) {
+		if err := f.forEachMappingBlockLocked(fr, at.Write, func(b safemem.Block) {
 			seq = safemem.BlockSeqOf(b)
-		})
-		return seq, err
+		}); err != nil {
+			return 0, safemem.BlockSeq{}, err
+		}
+		return fr.Start, seq, nil
 	}
 	blocks := make([]safemem.Block, 0, chunks)
-	err := f.forEachMappingBlockLocked(fr, at.Write, func(b safemem.Block) {
+	if err := f.forEachMappingBlockLocked(fr, at.Write, func(b safemem.Block) {
 		blocks = append(blocks, b)
-	})
-	return safemem.BlockSeqFromSlice(blocks), err
+	}); err != nil {
+		return 0, safemem.BlockSeq{}, err
+	}
+	return fr.Start, safemem.BlockSeqFromSlice(blocks), nil
 }
 
 // +checklocks:f.mapsMu
@@ -481,16 +511,24 @@ func (f *MmapCachedFile) RegenerateMappings(newFD int, replaceFD func() error) e
 	return nil
 }
 
-// DataFD implements memmap.File.DataFD.
-func (f *MmapCachedFile) DataFD(fr memmap.FileRange) (int, error) {
+// DataFDs implements memmap.File.DataFDs.
+func (f *MmapCachedFile) DataFDs(required, optional memmap.FileRange, at hostarch.AccessType) (memmap.FDRangeSeq, error) {
 	fd := f.FD()
 	if fd < 0 {
-		return -1, unix.EBADF
+		return memmap.FDRangeSeq{}, unix.EBADF
 	}
-	return fd, nil
+	return memmap.FDRangeSeqOf(memmap.FDRange{
+		FD:        fd,
+		FileRange: optional,
+	}), nil
 }
 
-// FD implements memmap.File.FD.
+// FD implements MmapFile.FD.
 func (f *MmapCachedFile) FD() int {
 	return int(f.fd.Load())
+}
+
+// FDs implements memmap.File.FDs.
+func (f *MmapCachedFile) FDs() []int {
+	return []int{f.FD()}
 }

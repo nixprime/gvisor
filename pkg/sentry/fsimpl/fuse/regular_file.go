@@ -17,7 +17,6 @@ package fuse
 import (
 	"io"
 	"math"
-	"sync"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -25,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -54,7 +54,7 @@ type regularFileFD struct {
 	// the file's data.
 	//
 	// Protected by dataMu.
-	data fsutil.FileRangeSet
+	data fsutil.SparseFileBackedMappable
 }
 
 // Allocate implements vfs.FileDescriptionImpl.Allocate.

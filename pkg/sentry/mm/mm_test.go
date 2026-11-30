@@ -421,7 +421,8 @@ func TestGetAllocationDirection(t *testing.T) {
 // readPinnedRange returns the current contents of the pinned range pr.
 func readPinnedRange(t *testing.T, pr PinnedRange) []byte {
 	t.Helper()
-	ims, err := pr.File.MapInternal(pr.FileRange(), hostarch.Read)
+	fr := pr.FileRange()
+	_, ims, err := pr.File.MapInternal(fr, fr, hostarch.Read)
 	if err != nil {
 		t.Fatalf("MapInternal got err %v want nil", err)
 	}
@@ -621,11 +622,10 @@ func TestMRemapMappableOffsetOverflow(t *testing.T) {
 	defer mm.DecUsers(ctx)
 
 	mf := pgalloc.MemoryFileFromContext(ctx)
-	fr, err := mf.Allocate(3*pageSize, pgalloc.AllocOpts{})
+	mappable, err := NewSpecialMappable("test_mappable", mf, 3*pageSize, pgalloc.AllocOpts{})
 	if err != nil {
-		t.Fatalf("failed to allocate memory file range: %v", err)
+		t.Fatalf("failed to create SpecialMappable: %v", err)
 	}
-	mappable := NewSpecialMappable("test_mappable", mf, fr)
 	defer mappable.DecRef(ctx)
 
 	// Map a page at a high offset (2^64 - 2*PageSize).
@@ -754,21 +754,21 @@ func testMemoryManagerWithExhaustibleMemory(ctx context.Context, t *testing.T) (
 		if _, err := unix.FcntlInt(uintptr(memfd), unix.F_ADD_SEALS, unix.F_SEAL_GROW); err != nil {
 			t.Fatalf("fcntl(F_ADD_SEALS, F_SEAL_GROW) got err %v want nil", err)
 		}
-		var frs []memmap.FileRange
+		var allocs []*pgalloc.MemoryFileAllocatedRange
 		t.Cleanup(func() {
-			for _, fr := range frs {
-				mf.DecRef(fr)
+			for _, alloc := range allocs {
+				alloc.Destroy()
 			}
 		})
 		// Since mf can no longer grow, this terminates once all of its free
 		// pages are allocated. The allocated pages are never committed.
 		for length := uint64(1 << 30); length >= pageSize; length /= 2 {
 			for {
-				fr, err := mf.Allocate(length, pgalloc.AllocOpts{})
-				if err != nil {
+				alloc := &pgalloc.MemoryFileAllocatedRange{}
+				if err := alloc.Allocate(mf, length, pgalloc.AllocOpts{}); err != nil {
 					break
 				}
-				frs = append(frs, fr)
+				allocs = append(allocs, alloc)
 			}
 		}
 	}
@@ -843,11 +843,10 @@ func TestForkCopyFailure(t *testing.T) {
 			// Also map a MappingIdentity, on which Fork takes a reference for
 			// the child.
 			mf := pgalloc.MemoryFileFromContext(ctx)
-			fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+			mappable, err := NewSpecialMappable("test_mappable", mf, pageSize, pgalloc.AllocOpts{})
 			if err != nil {
-				t.Fatalf("Allocate got err %v want nil", err)
+				t.Fatalf("NewSpecialMappable got err %v want nil", err)
 			}
-			mappable := NewSpecialMappable("test_mappable", mf, fr)
 			defer mappable.DecRef(ctx)
 			if _, err := mm.MMap(ctx, memmap.MMapOpts{
 				Length:          pageSize,
@@ -1166,17 +1165,18 @@ func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 // being loaded asynchronously does not wait for the rest of the pma to load.
 func TestIODuringAsyncPageLoad(t *testing.T) {
 	const (
-		size  = 2 * asyncLoadMapUnit
-		gated = asyncLoadMapUnit
+		gated = 32 << 20
+		size  = 2 * gated
 	)
 	ctx := contexttest.Context(t)
 
 	src := newTestMemoryFile(t)
-	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
-	if err != nil {
+	var srcAlloc pgalloc.MemoryFileAllocatedRange
+	if err := srcAlloc.Allocate(src, size, pgalloc.AllocOpts{Kind: usage.Anonymous}); err != nil {
 		t.Fatalf("Allocate got err %v want nil", err)
 	}
-	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, size), int64(fr.Start)); err != nil {
+	fr := srcAlloc.FileRange()
+	if _, err := unix.Pwrite(int(src.File().Fd()), bytes.Repeat([]byte{1}, size), int64(fr.Start)); err != nil {
 		t.Fatalf("Pwrite got err %v want nil", err)
 	}
 	var metadata, pages bytes.Buffer
@@ -1269,12 +1269,13 @@ type bufferedIOFallbackFile struct {
 	*pgalloc.MemoryFile
 }
 
-func (f *bufferedIOFallbackFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
-	return safemem.BlockSeq{}, memmap.BufferedIOFallbackErr{}
+func (f *bufferedIOFallbackFile) MapInternal(required, optional memmap.FileRange, at hostarch.AccessType) (uint64, safemem.BlockSeq, error) {
+	return 0, safemem.BlockSeq{}, memmap.BufferedIOFallbackErr{}
 }
 
 func (f *bufferedIOFallbackFile) BufferReadAt(off uint64, dst []byte) (uint64, error) {
-	ims, err := f.MemoryFile.MapInternal(memmap.FileRange{Start: off, End: off + uint64(len(dst))}, hostarch.Read)
+	fr := memmap.FileRange{Start: off, End: off + uint64(len(dst))}
+	_, ims, err := f.MemoryFile.MapInternal(fr, fr, hostarch.Read)
 	if err != nil {
 		return 0, err
 	}
@@ -1282,7 +1283,8 @@ func (f *bufferedIOFallbackFile) BufferReadAt(off uint64, dst []byte) (uint64, e
 }
 
 func (f *bufferedIOFallbackFile) BufferWriteAt(off uint64, src []byte) (uint64, error) {
-	ims, err := f.MemoryFile.MapInternal(memmap.FileRange{Start: off, End: off + uint64(len(src))}, hostarch.Write)
+	fr := memmap.FileRange{Start: off, End: off + uint64(len(src))}
+	_, ims, err := f.MemoryFile.MapInternal(fr, fr, hostarch.Write)
 	if err != nil {
 		return 0, err
 	}
@@ -1310,21 +1312,22 @@ func TestEnsurePMAsExistBufferedIOFallback(t *testing.T) {
 	defer mm.DecUsers(ctx)
 
 	mf := pgalloc.MemoryFileFromContext(ctx)
-	fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+	sm, err := NewSpecialMappable("buffered_fallback", mf, pageSize, pgalloc.AllocOpts{})
 	if err != nil {
-		t.Fatalf("failed to allocate memory file range: %v", err)
+		t.Fatalf("failed to create SpecialMappable: %v", err)
 	}
+	fr := sm.FileRange()
 	want := bytes.Repeat([]byte{0xa5}, pageSizeInt)
-	ims, err := mf.MapInternal(fr, hostarch.Write)
-	if err != nil {
-		t.Fatalf("MapInternal got err %v want nil", err)
-	}
-	if _, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(want))); err != nil {
+	if err := sm.AllocatedRange().WithInternalMappings(hostarch.ReadWrite, func(ims safemem.BlockSeq) error {
+		_, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(want)))
+		return err
+	}); err != nil {
+		sm.DecRef(ctx)
 		t.Fatalf("failed to fill memory file range: %v", err)
 	}
 
 	mappable := &bufferedIOFallbackMappable{
-		SpecialMappable: NewSpecialMappable("buffered_fallback", mf, fr),
+		SpecialMappable: sm,
 		file:            &bufferedIOFallbackFile{MemoryFile: mf},
 	}
 	defer mappable.DecRef(ctx)
@@ -1347,7 +1350,7 @@ func TestEnsurePMAsExistBufferedIOFallback(t *testing.T) {
 	}
 
 	got := make([]byte, pageSizeInt)
-	ims, err = mf.MapInternal(fr, hostarch.Read)
+	_, ims, err := mf.MapInternal(fr, fr, hostarch.Read)
 	if err != nil {
 		t.Fatalf("MapInternal got err %v want nil", err)
 	}
@@ -1356,6 +1359,279 @@ func TestEnsurePMAsExistBufferedIOFallback(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Errorf("EnsurePMAsExist modified mapped file contents: got %#x..., want %#x...", got[:4], want[:4])
+	}
+}
+
+type readOnlyTrackingFile struct {
+	*pgalloc.MemoryFile
+	readOnly          bool
+	makeWritableCalls int
+}
+
+func (f *readOnlyTrackingFile) AddFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64, at hostarch.AccessType, memCgID uint32) bool {
+	f.MemoryFile.AddFileMapping(fms, mr, offset, at, memCgID)
+	return f.readOnly
+}
+
+func (f *readOnlyTrackingFile) DataFDs(required, optional memmap.FileRange, at hostarch.AccessType) (memmap.FDRangeSeq, error) {
+	if f.readOnly && at.Write {
+		return memmap.FDRangeSeq{}, memmap.CallMakeFileMappingsWritableError{}
+	}
+	return f.MemoryFile.DataFDs(required, optional, at)
+}
+
+func (f *readOnlyTrackingFile) MapInternal(required, optional memmap.FileRange, at hostarch.AccessType) (uint64, safemem.BlockSeq, error) {
+	if f.readOnly && at.Write {
+		return 0, safemem.BlockSeq{}, memmap.CallMakeFileMappingsWritableError{}
+	}
+	return f.MemoryFile.MapInternal(required, optional, at)
+}
+
+func (f *readOnlyTrackingFile) PinPages(fr memmap.FileRange, memCgID uint32) error {
+	if f.readOnly {
+		return memmap.CallMakeFileMappingsWritableError{}
+	}
+	return f.MemoryFile.PinPages(fr, memCgID)
+}
+
+type readOnlyTrackingMappable struct {
+	*SpecialMappable
+	file *readOnlyTrackingFile
+	mm   *MemoryManager
+	mr   memmap.Uint64Range
+}
+
+func (m *readOnlyTrackingMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	ts, err := m.SpecialMappable.Translate(ctx, required, optional, at)
+	for i := range ts {
+		ts[i].File = m.file
+	}
+	return ts, err
+}
+
+func TestMakeFileMappingsWritableRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   func(ctx context.Context, t *testing.T, mm *MemoryManager, addr hostarch.Addr)
+	}{
+		{
+			name: "CopyOut",
+			op: func(ctx context.Context, t *testing.T, mm *MemoryManager, addr hostarch.Addr) {
+				want := []byte("overlay-write")
+				if n, err := mm.CopyOut(ctx, addr, want, usermem.IOOpts{}); err != nil || n != len(want) {
+					t.Fatalf("CopyOut got (%d, %v), want (%d, nil)", n, err, len(want))
+				}
+				got := make([]byte, len(want))
+				if n, err := mm.CopyIn(ctx, addr, got, usermem.IOOpts{}); err != nil || n != len(want) {
+					t.Fatalf("CopyIn got (%d, %v), want (%d, nil)", n, err, len(want))
+				}
+				if !bytes.Equal(got, want) {
+					t.Errorf("CopyIn got %q, want %q", got, want)
+				}
+			},
+		},
+		{
+			name: "HandleUserFault",
+			op: func(ctx context.Context, t *testing.T, mm *MemoryManager, addr hostarch.Addr) {
+				if err := mm.HandleUserFault(ctx, addr, hostarch.ReadWrite, 0); err != nil {
+					t.Fatalf("HandleUserFault(ReadWrite) got %v, want nil", err)
+				}
+			},
+		},
+		{
+			name: "Pin",
+			op: func(ctx context.Context, t *testing.T, mm *MemoryManager, addr hostarch.Addr) {
+				prs, err := mm.Pin(ctx, hostarch.AddrRange{Start: addr, End: addr + pageSizeAddr}, hostarch.Read, false)
+				if err != nil {
+					t.Fatalf("Pin got %v, want nil", err)
+				}
+				Unpin(prs)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+
+			mf := pgalloc.MemoryFileFromContext(ctx)
+			sm, err := NewSpecialMappable("ro_test", mf, pageSize, pgalloc.AllocOpts{})
+			if err != nil {
+				t.Fatalf("NewSpecialMappable failed: %v", err)
+			}
+			file := &readOnlyTrackingFile{MemoryFile: mf, readOnly: true}
+			mappable := &readOnlyTrackingMappable{
+				SpecialMappable: sm,
+				file:            file,
+				mm:              mm,
+			}
+			defer mappable.DecRef(ctx)
+
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:          pageSize,
+				MappingIdentity: mappable,
+				Mappable:        mappable,
+				Private:         false,
+				Perms:           hostarch.ReadWrite,
+				MaxPerms:        hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatalf("MMap failed: %v", err)
+			}
+			mappable.mr = memmap.Uint64Range{Start: uint64(addr), End: uint64(addr + pageSizeAddr)}
+
+			// Reading must NOT trigger MakeFileMappingsWritable.
+			buf := make([]byte, 4)
+			if _, err := mm.CopyIn(ctx, addr, buf, usermem.IOOpts{}); err != nil {
+				t.Fatalf("CopyIn failed: %v", err)
+			}
+			if file.makeWritableCalls != 0 {
+				t.Fatalf("CopyIn triggered %d MakeFileMappingsWritable calls, want 0", file.makeWritableCalls)
+			}
+
+			// Hook MakeFileMappingsWritable via Begin/EndFileMappingReadOnly.
+			fr := sm.FileRange()
+			fileWithHook := &readOnlyWritableHookFile{
+				readOnlyTrackingFile: file,
+				mm:                   mm,
+				mr:                   mappable.mr,
+				fr:                   fr,
+			}
+			mappable.file = nil // force use of fileWithHook on existing pma
+			mm.InvalidateTranslations(hostarch.AddrRange{Start: addr, End: addr + pageSizeAddr}, memmap.InvalidateTranslationsOpts{})
+			mappable.file = fileWithHook.readOnlyTrackingFile
+			// Wrap file in pma via custom mappable:
+			hookMappable := &readOnlyHookMappable{SpecialMappable: sm, file: fileWithHook}
+			if _, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:          pageSize,
+				Addr:            addr,
+				Fixed:           true,
+				Unmap:           true,
+				MappingIdentity: hookMappable,
+				Mappable:        hookMappable,
+				Private:         false,
+				Perms:           hostarch.ReadWrite,
+				MaxPerms:        hostarch.AnyAccess,
+			}); err != nil {
+				t.Fatalf("MMap(hookMappable) failed: %v", err)
+			}
+
+			// Populate cached read-only internal mapping first.
+			if _, err := mm.CopyIn(ctx, addr, buf, usermem.IOOpts{}); err != nil {
+				t.Fatalf("CopyIn failed: %v", err)
+			}
+			if file.makeWritableCalls != 0 {
+				t.Fatalf("CopyIn triggered %d MakeFileMappingsWritable calls, want 0", file.makeWritableCalls)
+			}
+
+			tc.op(ctx, t, mm, addr)
+			if file.makeWritableCalls != 1 {
+				t.Errorf("MakeFileMappingsWritable called %d times, want 1", file.makeWritableCalls)
+			}
+		})
+	}
+}
+
+type readOnlyWritableHookFile struct {
+	*readOnlyTrackingFile
+	mm *MemoryManager
+	mr memmap.Uint64Range
+	fr memmap.FileRange
+}
+
+func (f *readOnlyWritableHookFile) MakeFileMappingsWritable(required, optional memmap.FileRange) error {
+	f.makeWritableCalls++
+	if err := f.mm.BeginFileMappingReadOnly(f.mr, f, f.fr); err != nil {
+		return err
+	}
+	f.readOnly = false
+	f.mm.EndFileMappingReadOnly(f.mr, f, f.fr)
+	return nil
+}
+
+type readOnlyHookMappable struct {
+	*SpecialMappable
+	file *readOnlyWritableHookFile
+}
+
+func (m *readOnlyHookMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	ts, err := m.SpecialMappable.Translate(ctx, required, optional, at)
+	for i := range ts {
+		ts[i].File = m.file
+	}
+	return ts, err
+}
+
+type failingMapFileAddressSpace struct {
+	platform.AddressSpace
+	mapErr   error
+	unmapped []hostarch.AddrRange
+}
+
+func (as *failingMapFileAddressSpace) MapFile(addr hostarch.Addr, f memmap.File, required, optional memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	return as.mapErr
+}
+
+func (as *failingMapFileAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
+	as.unmapped = append(as.unmapped, hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)})
+}
+
+func (as *failingMapFileAddressSpace) Release() {}
+
+func TestEndFileMappingReadOnlyUnmapsOnMapASError(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	as := &failingMapFileAddressSpace{}
+	mm.as = as
+
+	// Map three contiguous pages and set the middle page to NoAccess so
+	// EndFileMappingReadOnly splits remapping across firstRemapAR and
+	// moreRemapARs.
+	sm, err := NewSpecialMappable("test-ro-unmap", mm.mf, 3*pageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("NewSpecialMappable failed: %v", err)
+	}
+	defer sm.DecRef(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          3 * pageSize,
+		MappingIdentity: sm,
+		Mappable:        sm,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap failed: %v", err)
+	}
+	if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
+		t.Fatalf("HandleUserFault(page 0) failed: %v", err)
+	}
+	if err := mm.HandleUserFault(ctx, addr+2*pageSizeAddr, hostarch.Read, 0); err != nil {
+		t.Fatalf("HandleUserFault(page 2) failed: %v", err)
+	}
+	if err := mm.MProtect(addr+pageSizeAddr, pageSize, hostarch.NoAccess, false); err != nil {
+		t.Fatalf("MProtect failed: %v", err)
+	}
+
+	mr := memmap.Uint64Range{Start: uint64(addr), End: uint64(addr + 3*pageSizeAddr)}
+	fr := sm.FileRange()
+	if err := mm.BeginFileMappingReadOnly(mr, mm.mf, fr); err != nil {
+		t.Fatalf("BeginFileMappingReadOnly failed: %v", err)
+	}
+
+	// Fail MapFile during EndFileMappingReadOnly and verify unmapASLocked is
+	// called for each non-contiguous remap range.
+	as.mapErr = linuxerr.ENOMEM
+	as.unmapped = nil
+	mm.EndFileMappingReadOnly(mr, mm.mf, fr)
+	want := []hostarch.AddrRange{
+		{Start: addr, End: addr + pageSizeAddr},
+		{Start: addr + 2*pageSizeAddr, End: addr + 3*pageSizeAddr},
+	}
+	if len(as.unmapped) != len(want) || as.unmapped[0] != want[0] || as.unmapped[1] != want[1] {
+		t.Fatalf("EndFileMappingReadOnly unmapped = %v, want %v", as.unmapped, want)
 	}
 }
 

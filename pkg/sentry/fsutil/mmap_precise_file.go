@@ -101,8 +101,34 @@ func (f *MmapPreciseFile) MappableRelease() {
 	}
 }
 
-// IncRef implements memmap.File.IncRef.
-func (f *MmapPreciseFile) IncRef(fr memmap.FileRange, memCgID uint32) {
+// AddFileMapping implements memmap.File.AddFileMapping.
+func (f *MmapPreciseFile) AddFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64, at hostarch.AccessType, memCgID uint32) bool {
+	f.incRef(memmap.FileRange{offset, offset + mr.Length()})
+	return false
+}
+
+// RemoveFileMapping implements memmap.File.RemoveFileMapping.
+func (f *MmapPreciseFile) RemoveFileMapping(fms memmap.FileMappingSpace, mr memmap.Uint64Range, offset uint64) {
+	f.decRef(memmap.FileRange{offset, offset + mr.Length()})
+}
+
+// PinPages implements memmap.File.PinPages.
+func (f *MmapPreciseFile) PinPages(fr memmap.FileRange, memCgID uint32) error {
+	f.incRef(fr)
+	return nil
+}
+
+// UnpinPages implements memmap.File.UnpinPages.
+func (f *MmapPreciseFile) UnpinPages(fr memmap.FileRange) {
+	f.decRef(fr)
+}
+
+// MakeFileMappingsWritable implements memmap.File.MakeFileMappingsWritable.
+func (f *MmapPreciseFile) MakeFileMappingsWritable(required, optional memmap.FileRange) error {
+	return nil
+}
+
+func (f *MmapPreciseFile) incRef(fr memmap.FileRange) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	seg, gap := f.refs.Find(fr.Start)
@@ -112,7 +138,7 @@ func (f *MmapPreciseFile) IncRef(fr memmap.FileRange, memCgID uint32) {
 			refs := seg.ValuePtr()
 			newRefs := *refs + 1
 			if newRefs < *refs {
-				panic(fmt.Sprintf("fsutil.MmapPreciseFile.IncRef(%v): adding page reference to %v would overflow", fr, seg.Range()))
+				panic(fmt.Sprintf("fsutil.MmapPreciseFile.incRef(%v): adding page reference to %v would overflow", fr, seg.Range()))
 			}
 			*refs = newRefs
 		} else if gap.Ok() {
@@ -126,8 +152,7 @@ func (f *MmapPreciseFile) IncRef(fr memmap.FileRange, memCgID uint32) {
 	}
 }
 
-// DecRef implements memmap.File.DecRef.
-func (f *MmapPreciseFile) DecRef(fr memmap.FileRange) {
+func (f *MmapPreciseFile) decRef(fr memmap.FileRange) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	rseg := f.refs.FindSegment(fr.Start)
@@ -158,7 +183,8 @@ func (f *MmapPreciseFile) DecRef(fr memmap.FileRange) {
 }
 
 // MapInternal implements memmap.File.MapInternal.
-func (f *MmapPreciseFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+func (f *MmapPreciseFile) MapInternal(required, optional memmap.FileRange, at hostarch.AccessType) (uint64, safemem.BlockSeq, error) {
+	fr := optional
 	f.mapsMu.Lock()
 	defer f.mapsMu.Unlock()
 	prot := unix.PROT_READ
@@ -173,7 +199,7 @@ func (f *MmapPreciseFile) MapInternal(fr memmap.FileRange, at hostarch.AccessTyp
 		if seg.Ok() {
 			block, newSeg, errno := f.mapInternalSegment(&fr, seg, prot, at.Write)
 			if errno != 0 {
-				return safemem.BlockSeq{}, errno
+				return 0, safemem.BlockSeq{}, errno
 			}
 			blocks = append(blocks, block)
 			seg, gap = newSeg.NextNonEmpty()
@@ -185,7 +211,7 @@ func (f *MmapPreciseFile) MapInternal(fr memmap.FileRange, at hostarch.AccessTyp
 		if gap.Ok() {
 			block, newSeg, errno := f.mapInternalGap(&fr, gap, prot, at.Write)
 			if errno != 0 {
-				return safemem.BlockSeq{}, errno
+				return 0, safemem.BlockSeq{}, errno
 			}
 			blocks = append(blocks, block)
 			seg, gap = newSeg.NextSegment(), mappingGapIterator{}
@@ -196,10 +222,10 @@ func (f *MmapPreciseFile) MapInternal(fr memmap.FileRange, at hostarch.AccessTyp
 		}
 	}
 	if fr.Length() > 0 {
-		return safemem.BlockSeq{}, fmt.Errorf("failed to map range %v", origFR)
+		return 0, safemem.BlockSeq{}, fmt.Errorf("failed to map range %v", origFR)
 	}
 
-	return safemem.BlockSeqFromSlice(blocks), nil
+	return origFR.Start, safemem.BlockSeqFromSlice(blocks), nil
 }
 
 // +checklocks:f.mapsMu
@@ -284,14 +310,25 @@ func (f *MmapPreciseFile) MemoryType() hostarch.MemoryType {
 	return f.memType
 }
 
-// DataFD implements memmap.File.DataFD.
-func (f *MmapPreciseFile) DataFD(fr memmap.FileRange) (int, error) {
-	return f.fd, nil
+// DataFDs implements memmap.File.DataFDs.
+func (f *MmapPreciseFile) DataFDs(required, optional memmap.FileRange, at hostarch.AccessType) (memmap.FDRangeSeq, error) {
+	if f.fd < 0 {
+		return memmap.FDRangeSeq{}, unix.EBADF
+	}
+	return memmap.FDRangeSeqOf(memmap.FDRange{
+		FD:        f.fd,
+		FileRange: optional,
+	}), nil
 }
 
-// FD implements memmap.File.FD.
+// FD implements MmapFile.FD.
 func (f *MmapPreciseFile) FD() int {
 	return f.fd
+}
+
+// FDs implements memmap.File.FDs.
+func (f *MmapPreciseFile) FDs() []int {
+	return []int{f.fd}
 }
 
 type refsSetFuncs struct{}

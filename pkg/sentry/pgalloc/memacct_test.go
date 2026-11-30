@@ -20,8 +20,18 @@ import (
 
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
+
+type noopFileMappingSpace struct{}
+
+func (noopFileMappingSpace) BeginFileMappingReadOnly(memmap.Uint64Range, memmap.File, memmap.FileRange) error {
+	return nil
+}
+
+func (noopFileMappingSpace) EndFileMappingReadOnly(memmap.Uint64Range, memmap.File, memmap.FileRange) {
+}
 
 // newTestNoReleaseMemoryFile creates a MemoryFile for testing memory
 // accounting. It has no releaser goroutine, allowing tests to
@@ -96,11 +106,13 @@ func TestMemoryAccountingAllocated(t *testing.T) {
 	cg2Before := usage.MemoryAccounting.TotalPerCg(2)
 
 	// Under MemoryAccountingAllocated, allocations are accounted immediately.
-	fr1, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
+	mr1 := memmap.Uint64Range{0, allocLen}
+	mr2 := memmap.Uint64Range{allocLen, 2 * allocLen}
+	fr1, err := f.Allocate(noopFileMappingSpace{}, mr1, hostarch.ReadWrite, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
 	if err != nil {
 		t.Fatalf("Allocate failed: %v", err)
 	}
-	fr2, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateUncommitted})
+	fr2, err := f.Allocate(noopFileMappingSpace{}, mr2, hostarch.ReadWrite, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateUncommitted})
 	if err != nil {
 		t.Fatalf("Allocate failed: %v", err)
 	}
@@ -156,7 +168,7 @@ func TestMemoryAccountingAllocated(t *testing.T) {
 	}
 
 	// Dropping the last reference on fr1 reclassifies it as System.
-	f.DecRef(fr1)
+	f.RemoveFileMapping(noopFileMappingSpace{}, mr1, fr1.Start)
 	checkAccounting(t, f, before, totalBefore, 2*allocLen, usage.MemoryStats{
 		System: allocLen,
 		Tmpfs:  allocLen,
@@ -180,7 +192,7 @@ func TestMemoryAccountingAllocated(t *testing.T) {
 
 	// Dropping the last reference on fr2 and releasing it returns accounting
 	// to the baseline.
-	f.DecRef(fr2)
+	f.RemoveFileMapping(noopFileMappingSpace{}, mr2, fr2.Start)
 	checkAccounting(t, f, before, totalBefore, allocLen, usage.MemoryStats{
 		System: allocLen,
 	})
@@ -210,16 +222,18 @@ func TestMemoryAccountingCommitted(t *testing.T) {
 
 	// Under MemoryAccountingCommitted, allocations are not accounted
 	// immediately.
-	fr1, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
+	mr1 := memmap.Uint64Range{0, allocLen}
+	mr2 := memmap.Uint64Range{allocLen, 2 * allocLen}
+	fr1, err := f.Allocate(noopFileMappingSpace{}, mr1, hostarch.ReadWrite, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
 	if err != nil {
 		t.Fatalf("Allocate failed: %v", err)
 	}
-	defer f.DecRef(fr1)
-	fr2, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateUncommitted})
+	defer f.RemoveFileMapping(noopFileMappingSpace{}, mr1, fr1.Start)
+	fr2, err := f.Allocate(noopFileMappingSpace{}, mr2, hostarch.ReadWrite, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateUncommitted})
 	if err != nil {
 		t.Fatalf("Allocate failed: %v", err)
 	}
-	defer f.DecRef(fr2)
+	defer f.RemoveFileMapping(noopFileMappingSpace{}, mr2, fr2.Start)
 	checkAccounting(t, f, before, totalBefore, 0, usage.MemoryStats{})
 	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
 		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
@@ -270,16 +284,18 @@ func TestMemoryAccountingDisabled(t *testing.T) {
 	cg2Before := usage.MemoryAccounting.TotalPerCg(2)
 
 	// Under MemoryAccountingDisabled, allocations are not accounted.
-	fr1, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
+	mr1 := memmap.Uint64Range{0, allocLen}
+	mr2 := memmap.Uint64Range{allocLen, 2 * allocLen}
+	fr1, err := f.Allocate(noopFileMappingSpace{}, mr1, hostarch.ReadWrite, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
 	if err != nil {
 		t.Fatalf("Allocate failed: %v", err)
 	}
-	defer f.DecRef(fr1)
-	fr2, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateUncommitted})
+	defer f.RemoveFileMapping(noopFileMappingSpace{}, mr1, fr1.Start)
+	fr2, err := f.Allocate(noopFileMappingSpace{}, mr2, hostarch.ReadWrite, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateUncommitted})
 	if err != nil {
 		t.Fatalf("Allocate failed: %v", err)
 	}
-	defer f.DecRef(fr2)
+	defer f.RemoveFileMapping(noopFileMappingSpace{}, mr2, fr2.Start)
 	checkAccounting(t, f, before, totalBefore, 0, usage.MemoryStats{})
 	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
 		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
@@ -333,11 +349,12 @@ func TestRecyclingMemoryAccounting(t *testing.T) {
 	cg2Before := usage.MemoryAccounting.TotalPerCg(2)
 
 	// Allocate a range, then drop the last reference on it to make it waste.
-	fr1, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
+	mr := memmap.Uint64Range{0, allocLen}
+	fr1, err := f.Allocate(noopFileMappingSpace{}, mr, hostarch.ReadWrite, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
 	if err != nil {
 		t.Fatalf("Allocate() failed: %v", err)
 	}
-	f.DecRef(fr1)
+	f.RemoveFileMapping(noopFileMappingSpace{}, mr, fr1.Start)
 	checkAccounting(t, f, before, totalBefore, allocLen, usage.MemoryStats{
 		System: allocLen,
 	})
@@ -345,7 +362,7 @@ func TestRecyclingMemoryAccounting(t *testing.T) {
 
 	// An allocation that may commit recycles the waste pages, reclassifying
 	// them under the new allocation's kind and cgroup.
-	fr2, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateCallerIndirectCommit})
+	fr2, err := f.Allocate(noopFileMappingSpace{}, mr, hostarch.ReadWrite, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateCallerIndirectCommit})
 	if err != nil {
 		t.Fatalf("Allocate() failed: %v", err)
 	}
@@ -372,7 +389,8 @@ func TestMemoryAccountingAllocatedImportMetadata(t *testing.T) {
 	f := newTestNoReleaseMemoryFile(t, MemoryFileOpts{
 		MemoryAccounting: MemoryAccountingAllocated,
 	})
-	if _, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted}); err != nil {
+	mr := memmap.Uint64Range{0, allocLen}
+	if _, err := f.Allocate(noopFileMappingSpace{}, mr, hostarch.ReadWrite, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted}); err != nil {
 		t.Fatalf("Allocate failed: %v", err)
 	}
 	checkAcctAllocatedBytes(t, f, allocLen)

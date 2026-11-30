@@ -114,12 +114,17 @@ func (mf *frontendFDMemmapFile) MemoryType() hostarch.MemoryType {
 	return mf.memType
 }
 
-// DataFD implements memmap.File.DataFD.
-func (mf *frontendFDMemmapFile) DataFD(fr memmap.FileRange) (int, error) {
-	return mf.FD(), nil
+// DataFDs implements memmap.File.DataFDs.
+func (mf *frontendFDMemmapFile) DataFDs(required, optional memmap.FileRange, at hostarch.AccessType) (memmap.FDRangeSeq, error) {
+	return memmap.FDRangeSeqOf(memmap.FDRange{FD: int(mf.hostFD), FileRange: optional}), nil
 }
 
-// FD implements memmap.File.FD.
+// FDs implements memmap.File.FDs.
+func (mf *frontendFDMemmapFile) FDs() []int {
+	return []int{int(mf.hostFD)}
+}
+
+// FD implements fsutil.MmapFile.FD.
 func (mf *frontendFDMemmapFile) FD() int {
 	return int(mf.hostFD)
 }

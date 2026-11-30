@@ -283,7 +283,7 @@ type Systrap struct {
 
 	// memoryFile is used to create a stub sysmsg stack which is shared with
 	// the Sentry. Since memoryFile is platform-private, it is never restored,
-	// so it is safe to call memoryFile.FD() rather than memoryFile.DataFD().
+	// so it is safe to call memoryFile.File() rather than memoryFile.DataFDs().
 	memoryFile *pgalloc.MemoryFile
 }
 
@@ -368,13 +368,6 @@ func New(opts platform.Options) (*Systrap, error) {
 		UseHostGlobalMemoryBarrier: platform.UseHostGlobalMemoryBarrier{MemBarrier: memBarrier},
 		memoryFile:                 mf,
 	}, nil
-}
-
-// MapUnit implements platform.Platform.MapUnit.
-func (*Systrap) MapUnit() uint64 {
-	// The host kernel manages page tables and arbitrary-sized mappings
-	// have effectively the same cost.
-	return 0
 }
 
 // MaxUserAddress returns the first address that may not be used by user

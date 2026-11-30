@@ -688,7 +688,7 @@ func (stubPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.Addr
 type nopAddressSpace struct{}
 
 // MapFile implements platform.AddressSpace.MapFile.
-func (nopAddressSpace) MapFile(hostarch.Addr, memmap.File, memmap.FileRange, hostarch.AccessType, bool) error {
+func (nopAddressSpace) MapFile(hostarch.Addr, memmap.File, memmap.FileRange, memmap.FileRange, hostarch.AccessType, bool) error {
 	return nil
 }
 

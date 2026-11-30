@@ -276,13 +276,6 @@ func NewWithOptions(opts platform.Options) (*PTrace, error) {
 	}, nil
 }
 
-// MapUnit implements platform.Platform.MapUnit.
-func (*PTrace) MapUnit() uint64 {
-	// The host kernel manages page tables and arbitrary-sized mappings
-	// have effectively the same cost.
-	return 0
-}
-
 // MaxUserAddress returns the first address that may not be used by user
 // applications.
 func (*PTrace) MaxUserAddress() hostarch.Addr {

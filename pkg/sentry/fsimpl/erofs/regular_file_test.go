@@ -151,7 +151,8 @@ func checkMapping(t *testing.T, fd *regularFileFD, r memmap.MappableRange, want 
 	}
 	got := make([]byte, r.Length())
 	for _, tr := range ts {
-		blocks, err := tr.File.MapInternal(tr.FileRange(), hostarch.Read)
+		fr := tr.FileRange()
+		_, blocks, err := tr.File.MapInternal(fr, fr, hostarch.Read)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +277,8 @@ func TestChunkReadAndMMap(t *testing.T) {
 				}
 				got := make([]byte, end)
 				for _, tr := range ts {
-					blocks, err := tr.File.MapInternal(tr.FileRange(), hostarch.Read)
+					fr := tr.FileRange()
+					_, blocks, err := tr.File.MapInternal(fr, fr, hostarch.Read)
 					if err != nil {
 						t.Fatal(err)
 					}

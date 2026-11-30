@@ -58,9 +58,7 @@ type ringBuffer struct {
 	// +checklocks:dataMu
 	mapping memmap.MappableRange
 	// +checklocks:dataMu
-	data memmap.FileRange
-
-	mf *pgalloc.MemoryFile `state:"nosave"`
+	alloc pgalloc.MemoryFileAllocatedRange
 }
 
 // init initializes a PacketRingBuffer.
@@ -84,13 +82,10 @@ func (rb *ringBuffer) init(ctx context.Context, req *tcpip.TpacketReq) error {
 	if mf == nil {
 		panic(fmt.Sprintf("context.Context %T lacks non-nil value for key %T", ctx, pgalloc.CtxMemoryFile))
 	}
-	rb.mf = mf
-	fr, err := rb.mf.Allocate(rb.size, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
-	if err != nil {
+	if err := rb.alloc.Allocate(mf, rb.size, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)}); err != nil {
 		return err
 	}
 	rb.mapping = memmap.MappableRange{Start: 0, End: rb.size}
-	rb.data = fr
 	return nil
 }
 
@@ -99,7 +94,7 @@ func (rb *ringBuffer) init(ctx context.Context, req *tcpip.TpacketReq) error {
 // The owning endpoint must be locked when calling this function.
 func (rb *ringBuffer) destroy() {
 	rb.dataMu.Lock()
-	rb.mf.DecRef(rb.data)
+	rb.alloc.Destroy()
 	rb.dataMu.Unlock()
 }
 
@@ -123,8 +118,8 @@ func (rb *ringBuffer) AppendTranslation(ctx context.Context, required, optional 
 	mappableRange := rb.mapping.Intersect(optional)
 	ts = append(ts, memmap.Translation{
 		Source: mappableRange,
-		File:   rb.mf,
-		Offset: rb.data.Start + (mappableRange.Start - rb.mapping.Start),
+		File:   rb.alloc.MemoryFile(),
+		Offset: rb.alloc.FileRange().Start + (mappableRange.Start - rb.mapping.Start),
 		Perms:  hostarch.AnyAccess,
 	})
 	if beyondEOF {
@@ -139,47 +134,50 @@ func (rb *ringBuffer) FrameSize() uint32 {
 	return rb.frameSize
 }
 
-// writeStatus writes the status of a frame to the ring buffer's internal
-// mappings at the provided frame number. It also clears the owner map for the
-// frame number if setting it to TP_STATUS_USER.
+// clearRxOwner clears the owner map bit for frameNum.
 //
 // The owning endpoint must be locked when calling this method.
+func (rb *ringBuffer) clearRxOwner(frameNum uint32) {
+	rb.rxOwnerMap.Remove(frameNum)
+}
+
+// writeStatus writes the status of a frame to the ring buffer's internal
+// mappings at the provided frame number.
+//
+// The caller must not hold the owning endpoint's mutex or mm.activeMu.
 func (rb *ringBuffer) writeStatus(frameNum uint32, status uint32) error {
-	if status&linux.TP_STATUS_USER != 0 {
-		rb.rxOwnerMap.Remove(frameNum)
-	}
 	rb.mu.Lock()
-	defer rb.mu.Unlock()
-	ims, err := rb.internalMappingsForFrame(frameNum, hostarch.Write)
-	if err != nil {
+	frameOff, frameLen := rb.frameBoundsLocked(frameNum)
+	rb.mu.Unlock()
+
+	return rb.withFrameInternalMappings(frameOff, frameLen, hostarch.ReadWrite, func(ims safemem.BlockSeq) error {
+		// Status is the first uint32 in the frame. It is a uint64 in TPACKET_V1,
+		// but is a uint32 in TPACKET_V2. In practice status is never larger than a
+		// uint32 for either version.
+		_, err := safemem.SwapUint32(ims.Head(), status)
 		return err
-	}
-	// Status is the first uint32 in the frame. It is a uint64 in TPACKET_V1,
-	// but is a uint32 in TPACKET_V2. In practice status is never larger than a
-	// uint32 for either version.
-	_, err = safemem.SwapUint32(ims.Head(), status)
-	return err
+	})
 }
 
 // writeFrame writes a frame to the ring buffer's internal mappings at the
 // provided frame number.
+//
+// The caller must not hold the owning endpoint's mutex or mm.activeMu.
 func (rb *ringBuffer) writeFrame(frameNum uint32, hdrView *buffer.View, pkt buffer.Buffer) error {
 	rb.mu.Lock()
-	defer rb.mu.Unlock()
-	ims, err := rb.internalMappingsForFrame(frameNum, hostarch.Write)
-	if err != nil {
-		return err
-	}
+	frameOff, frameLen := rb.frameBoundsLocked(frameNum)
+	rb.mu.Unlock()
+
 	frame := buffer.MakeWithView(hdrView)
 	frame.Merge(&pkt)
 	br := frame.AsBufferReader()
 	defer br.Close()
 
-	rdr := safemem.FromIOReader{Reader: &br}
-	if _, err = rdr.ReadToBlocks(ims); err != nil {
+	return rb.withFrameInternalMappings(frameOff, frameLen, hostarch.ReadWrite, func(ims safemem.BlockSeq) error {
+		rdr := safemem.FromIOReader{Reader: &br}
+		_, err := rdr.ReadToBlocks(ims)
 		return err
-	}
-	return nil
+	})
 }
 
 // incHead increments the head of the ring buffer.
@@ -250,26 +248,32 @@ func (rb *ringBuffer) bufferSize() uint64 {
 }
 
 // +checklocks:rb.mu
-func (rb *ringBuffer) internalMappingsForFrame(frameNum uint32, at hostarch.AccessType) (safemem.BlockSeq, error) {
-	rb.dataMu.RLock()
-	defer rb.dataMu.RUnlock()
-
+func (rb *ringBuffer) frameBoundsLocked(frameNum uint32) (off, length uint64) {
 	blockIdx := uint32(frameNum / rb.framesPerBlock)
 	frameIdx := uint32(frameNum % rb.framesPerBlock)
+	off = (uint64(blockIdx) * uint64(rb.blockSize)) + (uint64(frameIdx) * uint64(rb.frameSize))
+	return off, uint64(rb.frameSize)
+}
 
-	frameStart := rb.data.Start + (uint64(blockIdx) * uint64(rb.blockSize)) + (uint64(frameIdx) * uint64(rb.frameSize))
-	frameEnd := frameStart + uint64(rb.frameSize)
-
-	frameFR := memmap.FileRange{Start: frameStart, End: frameEnd}
-	return rb.mf.MapInternal(frameFR, at)
+func (rb *ringBuffer) withFrameInternalMappings(frameOff, frameLen uint64, at hostarch.AccessType, fn func(safemem.BlockSeq) error) error {
+	if !at.Write {
+		rb.dataMu.RLock()
+		defer rb.dataMu.RUnlock()
+	}
+	return rb.alloc.WithInternalMappings(at, func(bs safemem.BlockSeq) error { // +checklocksignore
+		return fn(bs.DropFirst64(frameOff).TakeFirst64(frameLen))
+	})
 }
 
 // +checklocks:rb.mu
 func (rb *ringBuffer) frameStatus(frameNum uint32) (uint32, error) {
-	ims, err := rb.internalMappingsForFrame(frameNum, hostarch.Read)
-	if err != nil {
-		return 0, err
-	}
-	// Status is the first uint32 in the frame.
-	return safemem.LoadUint32(ims.Head())
+	frameOff, frameLen := rb.frameBoundsLocked(frameNum)
+	var status uint32
+	err := rb.withFrameInternalMappings(frameOff, frameLen, hostarch.Read, func(ims safemem.BlockSeq) error {
+		// Status is the first uint32 in the frame.
+		var lerr error
+		status, lerr = safemem.LoadUint32(ims.Head())
+		return lerr
+	})
+	return status, err
 }

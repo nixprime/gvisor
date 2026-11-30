@@ -30,7 +30,6 @@ import (
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
-	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 )
@@ -60,23 +59,23 @@ func (s *subprocess) getThreadContextFromID(cid uint64) *sysmsg.ThreadContext {
 	return (*sysmsg.ThreadContext)(unsafe.Pointer(tcSlot))
 }
 
-func mmapContextQueueForSentry(memoryFile *pgalloc.MemoryFile, opts pgalloc.AllocOpts) (memmap.FileRange, *contextQueue) {
-	fr, err := memoryFile.Allocate(uint64(stubContextQueueRegionLen), opts)
-	if err != nil {
+func (s *subprocess) mmapContextQueueForSentry(opts pgalloc.AllocOpts) *contextQueue {
+	if err := s.contextQueueAlloc.Allocate(s.memoryFile, uint64(stubContextQueueRegionLen), opts); err != nil {
 		panic("failed to allocate a new subprocess context memory region")
 	}
+	fr := s.contextQueueAlloc.FileRange()
 	addr, errno := hostsyscall.RawSyscall6(
 		unix.SYS_MMAP,
 		0,
 		uintptr(fr.Length()),
 		unix.PROT_WRITE|unix.PROT_READ,
 		unix.MAP_SHARED|unix.MAP_FILE,
-		uintptr(memoryFile.FD()), uintptr(fr.Start))
+		s.memoryFile.File().Fd(), uintptr(fr.Start))
 	if errno != 0 {
 		panic(fmt.Sprintf("mmap failed for subprocess context memory region: %v", errno))
 	}
 
-	return fr, (*contextQueue)(unsafe.Pointer(addr))
+	return (*contextQueue)(unsafe.Pointer(addr))
 }
 
 func saveFPState(ctx *sharedContext, ac *arch.Context64) {

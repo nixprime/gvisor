@@ -56,19 +56,19 @@ go_template_instance(
 )
 
 go_template_instance(
-    name = "file_range_set_impl",
-    out = "file_range_set_impl.go",
+    name = "sparse_file_backed_mappable_set_impl",
+    out = "sparse_file_backed_mappable_set_impl.go",
     imports = {
         "memmap": "gvisor.dev/gvisor/pkg/sentry/memmap",
     },
     package = "fsutil",
-    prefix = "FileRange",
+    prefix = "SparseFileBackedMappable",
     template = "//pkg/segment:generic_set",
     types = {
         "Key": "uint64",
         "Range": "memmap.MappableRange",
-        "Value": "uint64",
-        "Functions": "FileRangeSetFunctions",
+        "Value": "SparseFileBackedMappableValue",
+        "Functions": "SparseFileBackedMappableSetFunctions",
     },
 )
 
@@ -113,8 +113,6 @@ go_library(
     srcs = [
         "dirty_set.go",
         "dirty_set_impl.go",
-        "file_range_set.go",
-        "file_range_set_impl.go",
         "frame_ref_set.go",
         "frame_ref_set_impl.go",
         "fsutil.go",
@@ -128,6 +126,8 @@ go_library(
         "mmap_unsafe.go",
         "refs_mutex.go",
         "refs_set.go",
+        "sparse_file_backed_mappable.go",
+        "sparse_file_backed_mappable_set_impl.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [

@@ -53,11 +53,11 @@ type uvmFDMemmapFile struct {
 }
 
 // MapInternal implements memmap.File.MapInternal.
-func (mf *uvmFDMemmapFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
-	bs, err := mf.MmapPreciseFile.MapInternal(fr, at)
+func (mf *uvmFDMemmapFile) MapInternal(required, optional memmap.FileRange, at hostarch.AccessType) (uint64, safemem.BlockSeq, error) {
+	start, bs, err := mf.MmapPreciseFile.MapInternal(required, optional, at)
 	if err != nil {
-		log.Warningf("PERF: uvmFDMemmapFile.MapInternal(%v) failed: %v; falling back to buffered I/O", fr, err)
-		return safemem.BlockSeq{}, memmap.BufferedIOFallbackErr{}
+		log.Warningf("PERF: uvmFDMemmapFile.MapInternal(%v, %v) failed: %v; falling back to buffered I/O", required, optional, err)
+		return 0, safemem.BlockSeq{}, memmap.BufferedIOFallbackErr{}
 	}
-	return bs, nil
+	return start, bs, nil
 }

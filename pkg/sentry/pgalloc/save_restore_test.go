@@ -71,11 +71,12 @@ func newSaveTestMemoryFile(t *testing.T, dir string, diskBacked bool) *MemoryFil
 
 func allocateSaveTestPages(t *testing.T, f *MemoryFile) memmap.FileRange {
 	t.Helper()
-	fr, err := f.Allocate(16*uint64(hostarch.PageSize), AllocOpts{Mode: AllocateUncommitted})
+	mr := memmap.Uint64Range{0, 16 * uint64(hostarch.PageSize)}
+	fr, err := f.Allocate(noopFileMappingSpace{}, mr, hostarch.ReadWrite, AllocOpts{Mode: AllocateUncommitted})
 	if err != nil {
 		t.Fatalf("Allocate: %v", err)
 	}
-	t.Cleanup(func() { f.DecRef(fr) })
+	t.Cleanup(func() { f.RemoveFileMapping(noopFileMappingSpace{}, mr, fr.Start) })
 	return fr
 }
 
@@ -92,7 +93,7 @@ func pwritePage(t *testing.T, f *MemoryFile, fr memmap.FileRange, page int, b by
 	t.Helper()
 	buf := make([]byte, hostarch.PageSize)
 	buf[17] = b
-	if _, err := unix.Pwrite(f.FD(), buf, int64(fr.Start)+int64(page*int(hostarch.PageSize))); err != nil {
+	if _, err := unix.Pwrite(int(f.File().Fd()), buf, int64(fr.Start)+int64(page*int(hostarch.PageSize))); err != nil {
 		t.Fatalf("Pwrite page %d: %v", page, err)
 	}
 }
@@ -203,7 +204,9 @@ func TestSaveToPreservesContents(t *testing.T) {
 			if err := restored.LoadFrom(context.Background(), &checkpoint, &LoadOpts{}); err != nil {
 				t.Fatalf("LoadFrom: %v", err)
 			}
-			t.Cleanup(func() { restored.DecRef(fr) })
+			t.Cleanup(func() {
+				restored.RemoveFileMapping(noopFileMappingSpace{}, memmap.Uint64Range{0, fr.Length()}, fr.Start)
+			})
 			restored.forEachMappingSlice(fr, func(bs []byte) {
 				if !bytes.Equal(bs, want) {
 					t.Error("restored contents differ from saved contents")
@@ -294,7 +297,9 @@ func TestAsyncSaveToPreservesContents(t *testing.T) {
 			if asyncErr != nil {
 				t.Fatalf("asynchronous page load: %v", asyncErr)
 			}
-			t.Cleanup(func() { restored.DecRef(fr) })
+			t.Cleanup(func() {
+				restored.RemoveFileMapping(noopFileMappingSpace{}, memmap.Uint64Range{0, fr.Length()}, fr.Start)
+			})
 			restored.forEachMappingSlice(fr, func(bs []byte) {
 				if !bytes.Equal(bs, want) {
 					t.Error("restored contents differ from saved contents")
@@ -329,7 +334,7 @@ func TestSaveToExitAfterSaving(t *testing.T) {
 				t.Errorf("knownCommittedBytes: got %d, want %d", got, want)
 			}
 			off := int64(fr.Start) + 5*int64(hostarch.PageSize)
-			data, err := unix.Seek(f.FD(), off, unix.SEEK_DATA)
+			data, err := unix.Seek(int(f.File().Fd()), off, unix.SEEK_DATA)
 			if err != nil && err != unix.ENXIO {
 				t.Fatalf("lseek(SEEK_DATA): %v", err)
 			}
@@ -366,7 +371,8 @@ func BenchmarkSaveToCommittedZeroPages(b *testing.B) {
 				if err != nil {
 					b.Fatalf("NewMemoryFile: %v", err)
 				}
-				fr, err := f.Allocate(size, AllocOpts{Mode: AllocateUncommitted})
+				sizeMR := memmap.Uint64Range{0, size}
+				fr, err := f.Allocate(noopFileMappingSpace{}, sizeMR, hostarch.ReadWrite, AllocOpts{Mode: AllocateUncommitted})
 				if err != nil {
 					b.Fatalf("Allocate: %v", err)
 				}
@@ -386,7 +392,7 @@ func BenchmarkSaveToCommittedZeroPages(b *testing.B) {
 					b.Fatalf("SaveTo: %v", err)
 				}
 				b.StopTimer()
-				f.DecRef(fr)
+				f.RemoveFileMapping(noopFileMappingSpace{}, sizeMR, fr.Start)
 				f.Destroy()
 			}
 		})
@@ -422,7 +428,8 @@ func BenchmarkSaveToDiskBacked(b *testing.B) {
 				if err != nil {
 					b.Fatalf("NewMemoryFile: %v", err)
 				}
-				fr, err := f.Allocate(size, AllocOpts{Mode: AllocateUncommitted})
+				sizeMR := memmap.Uint64Range{0, size}
+				fr, err := f.Allocate(noopFileMappingSpace{}, sizeMR, hostarch.ReadWrite, AllocOpts{Mode: AllocateUncommitted})
 				if err != nil {
 					b.Fatalf("Allocate: %v", err)
 				}
@@ -434,7 +441,7 @@ func BenchmarkSaveToDiskBacked(b *testing.B) {
 					b.Fatalf("SaveTo: %v", err)
 				}
 				b.StopTimer()
-				f.DecRef(fr)
+				f.RemoveFileMapping(noopFileMappingSpace{}, sizeMR, fr.Start)
 				f.Destroy()
 			}
 		})
@@ -495,7 +502,7 @@ func TestAsyncLoadShortRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { dst.DecRef(fr) })
+	t.Cleanup(func() { dst.RemoveFileMapping(noopFileMappingSpace{}, memmap.Uint64Range{0, fr.Length()}, fr.Start) })
 	if got, want := loadErr, linuxerr.EIO; got != want {
 		t.Fatalf("page loader: got %v, want %v", got, want)
 	}

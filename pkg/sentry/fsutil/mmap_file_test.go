@@ -124,20 +124,20 @@ func TestMmapCachedFileFailedWriteUpgradePreservesReadMapping(t *testing.T) {
 	var mf MmapCachedFile
 	mf.SetFD(roFD)
 	fr := memmap.FileRange{Start: 0, End: pageSize}
-	mf.IncRef(fr, 1)
+	_ = mf.PinPages(fr, 0)
 	defer func() {
-		mf.DecRef(fr)
+		mf.UnpinPages(fr)
 		mf.MappableRelease()
 	}()
 
-	roSeq, err := mf.MapInternal(fr, hostarch.Read)
+	_, roSeq, err := mf.MapInternal(fr, fr, hostarch.Read)
 	if err != nil {
 		t.Fatalf("MapInternal(Read) failed: %v", err)
 	}
 	roAddr := roSeq.Head().Addr()
 
 	// Both mprotect and fallback mmap fail with EACCES on a read-only FD.
-	if _, err := mf.MapInternal(fr, hostarch.ReadWrite); !errors.Is(err, unix.EACCES) {
+	if _, _, err := mf.MapInternal(fr, fr, hostarch.ReadWrite); !errors.Is(err, unix.EACCES) {
 		t.Fatalf("MapInternal(ReadWrite) err = %v, want %v", err, unix.EACCES)
 	}
 
@@ -154,7 +154,7 @@ func TestMmapCachedFileFailedWriteUpgradePreservesReadMapping(t *testing.T) {
 	}
 	_ = unix.Close(socks[0])
 
-	if _, err := mf.MapInternal(fr, hostarch.ReadWrite); !errors.Is(err, unix.ENODEV) {
+	if _, _, err := mf.MapInternal(fr, fr, hostarch.ReadWrite); !errors.Is(err, unix.ENODEV) {
 		t.Fatalf("MapInternal(ReadWrite) on socket FD err = %v, want %v", err, unix.ENODEV)
 	}
 
@@ -187,16 +187,16 @@ func TestMmapCachedFileWriteUpgradeInPlace(t *testing.T) {
 	var mf MmapCachedFile
 	mf.SetFD(rwFD)
 	fr := memmap.FileRange{Start: 0, End: pageSize}
-	mf.IncRef(fr, 1)
+	_ = mf.PinPages(fr, 0)
 	defer mf.MappableRelease()
 
-	roSeq, err := mf.MapInternal(fr, hostarch.Read)
+	_, roSeq, err := mf.MapInternal(fr, fr, hostarch.Read)
 	if err != nil {
 		t.Fatalf("MapInternal(Read) failed: %v", err)
 	}
 	roAddr := roSeq.Head().Addr()
 
-	rwSeq, err := mf.MapInternal(fr, hostarch.ReadWrite)
+	_, rwSeq, err := mf.MapInternal(fr, fr, hostarch.ReadWrite)
 	if err != nil {
 		t.Fatalf("MapInternal(ReadWrite) failed: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestMmapCachedFileWriteUpgradeInPlace(t *testing.T) {
 		t.Fatalf("file bytes = %q, want %q", got, updated)
 	}
 
-	mf.DecRef(fr)
+	mf.UnpinPages(fr)
 	assertFileUnmapped(t, p)
 }
 
@@ -230,10 +230,10 @@ func TestMmapCachedFileWriteUpgradeAfterDup3RetainsOldMappingUntilDecRef(t *test
 	var mf MmapCachedFile
 	mf.SetFD(roFD)
 	fr := memmap.FileRange{Start: 0, End: pageSize}
-	mf.IncRef(fr, 1)
+	_ = mf.PinPages(fr, 0)
 	defer mf.MappableRelease()
 
-	roSeq, err := mf.MapInternal(fr, hostarch.Read)
+	_, roSeq, err := mf.MapInternal(fr, fr, hostarch.Read)
 	if err != nil {
 		t.Fatalf("MapInternal(Read) failed: %v", err)
 	}
@@ -251,7 +251,7 @@ func TestMmapCachedFileWriteUpgradeAfterDup3RetainsOldMappingUntilDecRef(t *test
 	}
 	_ = unix.Close(rwFD)
 
-	rwSeq, err := mf.MapInternal(fr, hostarch.ReadWrite)
+	_, rwSeq, err := mf.MapInternal(fr, fr, hostarch.ReadWrite)
 	if err != nil {
 		t.Fatalf("MapInternal(ReadWrite) failed: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestMmapCachedFileWriteUpgradeAfterDup3RetainsOldMappingUntilDecRef(t *test
 		t.Fatalf("oldMappings[0] = %#x, want [%#x]", old, roAddr)
 	}
 
-	mf.DecRef(fr)
+	mf.UnpinPages(fr)
 
 	mf.mapsMu.Lock()
 	_, stillMapped := mf.mappings[0]
@@ -317,20 +317,20 @@ func TestMmapCachedFileRegenerateMappings(t *testing.T) {
 	var allRanges []memmap.FileRange
 	for i := uint64(0); i < numChunks; i++ {
 		fr := memmap.FileRange{Start: i * chunkSize(), End: i*chunkSize() + pageSize}
-		mf.IncRef(fr, 1)
+		_ = mf.PinPages(fr, 0)
 		allRanges = append(allRanges, fr)
 	}
 	defer mf.MappableRelease()
 
 	// Map chunk 0 ReadWrite and chunks 1..numChunks-1 Read so a failed
 	// RegenerateMappings against a read-only FD exercises partial staging cleanup.
-	seq1, err := mf.MapInternal(allRanges[0], hostarch.ReadWrite)
+	_, seq1, err := mf.MapInternal(allRanges[0], allRanges[0], hostarch.ReadWrite)
 	if err != nil {
 		t.Fatalf("MapInternal(ReadWrite) failed: %v", err)
 	}
 	addr1 := seq1.Head().Addr()
 	for i := 1; i < numChunks; i++ {
-		if _, err := mf.MapInternal(allRanges[i], hostarch.Read); err != nil {
+		if _, _, err := mf.MapInternal(allRanges[i], allRanges[i], hostarch.Read); err != nil {
 			t.Fatalf("MapInternal(Read, chunk %d) failed: %v", i, err)
 		}
 	}
@@ -403,7 +403,7 @@ func TestMmapCachedFileRegenerateMappings(t *testing.T) {
 	if got := seq1.Head().ToSlice()[:len(first)]; !bytes.Equal(got, first) {
 		t.Fatalf("retained mapping after RegenerateMappings = %q, want %q", got, first)
 	}
-	seq2, err := mf.MapInternal(allRanges[0], hostarch.Read)
+	_, seq2, err := mf.MapInternal(allRanges[0], allRanges[0], hostarch.Read)
 	if err != nil {
 		t.Fatalf("MapInternal(Read) after RegenerateMappings failed: %v", err)
 	}
@@ -416,7 +416,7 @@ func TestMmapCachedFileRegenerateMappings(t *testing.T) {
 	}
 
 	for _, fr := range allRanges {
-		mf.DecRef(fr)
+		mf.UnpinPages(fr)
 	}
 	mf.mapsMu.Lock()
 	oldNil := mf.oldMappings == nil
@@ -443,12 +443,12 @@ func TestMmapPreciseFileWriteUpgrade(t *testing.T) {
 	}
 	var roFile MmapPreciseFile
 	roFile.SetFD(roFD)
-	roFile.IncRef(fullRange, 1)
-	roSeq, err := roFile.MapInternal(fullRange, hostarch.Read)
+	_ = roFile.PinPages(fullRange, 0)
+	_, roSeq, err := roFile.MapInternal(fullRange, fullRange, hostarch.Read)
 	if err != nil {
 		t.Fatalf("MapInternal(Read) failed: %v", err)
 	}
-	if _, err := roFile.MapInternal(midPage, hostarch.ReadWrite); !errors.Is(err, unix.EACCES) {
+	if _, _, err := roFile.MapInternal(midPage, midPage, hostarch.ReadWrite); !errors.Is(err, unix.EACCES) {
 		t.Fatalf("MapInternal(ReadWrite) on O_RDONLY FD err = %v, want %v", err, unix.EACCES)
 	}
 	if got := roSeq.Head().ToSlice()[:len(initial)]; !bytes.Equal(got, initial) {
@@ -461,7 +461,7 @@ func TestMmapPreciseFileWriteUpgrade(t *testing.T) {
 	if !unfragmented {
 		t.Fatalf("read-only mapping remained fragmented or writable after failed upgrade")
 	}
-	roFile.DecRef(fullRange)
+	roFile.UnpinPages(fullRange)
 	roFile.MappableRelease()
 	assertFileUnmapped(t, p)
 
@@ -473,16 +473,16 @@ func TestMmapPreciseFileWriteUpgrade(t *testing.T) {
 	}
 	var rwFile MmapPreciseFile
 	rwFile.SetFD(rwFD)
-	rwFile.IncRef(fullRange, 1)
+	_ = rwFile.PinPages(fullRange, 0)
 	defer rwFile.MappableRelease()
 
-	seq1, err := rwFile.MapInternal(fullRange, hostarch.Read)
+	_, seq1, err := rwFile.MapInternal(fullRange, fullRange, hostarch.Read)
 	if err != nil {
 		t.Fatalf("MapInternal(Read) failed: %v", err)
 	}
 	for _, start := range []uint64{0, 2 * pageSize, pageSize} {
 		pageRange := memmap.FileRange{Start: start, End: start + pageSize}
-		seq2, err := rwFile.MapInternal(pageRange, hostarch.ReadWrite)
+		_, seq2, err := rwFile.MapInternal(pageRange, pageRange, hostarch.ReadWrite)
 		if err != nil {
 			t.Fatalf("MapInternal(ReadWrite, %v) failed: %v", pageRange, err)
 		}
@@ -508,7 +508,7 @@ func TestMmapPreciseFileWriteUpgrade(t *testing.T) {
 		}
 	}
 
-	rwFile.DecRef(fullRange)
+	rwFile.UnpinPages(fullRange)
 	assertFileUnmapped(t, p)
 }
 
@@ -524,9 +524,9 @@ func TestMmapCachedFileConcurrentReadAndUpgrade(t *testing.T) {
 		var mf MmapCachedFile
 		mf.SetFD(roFD)
 		fr := memmap.FileRange{Start: 0, End: pageSize}
-		mf.IncRef(fr, 1)
+		_ = mf.PinPages(fr, 0)
 
-		roSeq, err := mf.MapInternal(fr, hostarch.Read)
+		_, roSeq, err := mf.MapInternal(fr, fr, hostarch.Read)
 		if err != nil {
 			t.Fatalf("MapInternal(Read) failed: %v", err)
 		}
@@ -571,7 +571,7 @@ func TestMmapCachedFileConcurrentReadAndUpgrade(t *testing.T) {
 			defer writersWG.Done()
 			ready.Done()
 			<-startCh
-			if _, err := mf.MapInternal(fr, hostarch.ReadWrite); err != nil {
+			if _, _, err := mf.MapInternal(fr, fr, hostarch.ReadWrite); err != nil {
 				t.Errorf("MapInternal(ReadWrite) failed: %v", err)
 			}
 		}()
@@ -592,7 +592,7 @@ func TestMmapCachedFileConcurrentReadAndUpgrade(t *testing.T) {
 		done.Store(true)
 		readerWG.Wait()
 
-		mf.DecRef(fr)
+		mf.UnpinPages(fr)
 		mf.MappableRelease()
 		assertFileUnmapped(t, p)
 	}

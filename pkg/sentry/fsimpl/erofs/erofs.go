@@ -92,7 +92,7 @@ type filesystem struct {
 	memoryFile *pgalloc.MemoryFile `state:"nosave"`
 
 	// zeroPage is a page of memoryFile that backs mappings of sparse holes.
-	zeroPage memmap.FileRange
+	zeroPage pgalloc.MemoryFileAllocatedRange
 
 	// useReadForIO indicates that file I/O should be driven by read syscalls
 	// from the image file descriptor instead of the image mapping.
@@ -194,8 +194,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	cu.Add(func() { fs.vfsfs.DecRef(ctx) })
 	imageCu.Release()
 
-	fs.zeroPage, err = fs.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
-	if err != nil {
+	if err := fs.zeroPage.Allocate(fs.memoryFile, uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)}); err != nil {
 		return nil, nil, err
 	}
 
@@ -256,9 +255,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 	if fs.root != nil {
 		fs.root.DecRef(ctx)
 	}
-	if fs.zeroPage.Length() != 0 {
-		fs.memoryFile.DecRef(fs.zeroPage)
-	}
+	fs.zeroPage.Destroy()
 	fs.image.Close()
 	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 }
@@ -365,11 +362,11 @@ type inode struct {
 	// inlineTailMu protects inlineTail.
 	inlineTailMu sync.Mutex `state:"nosave"`
 
-	// inlineTail is the range of fs.memoryFile that holds a copy of the
-	// file's tail-packed inline data, or an empty range until the tail is
-	// first mapped. Translations of other file data are into fs.mf.
+	// inlineTail holds a copy of the file's tail-packed inline data in
+	// fs.memoryFile, or an empty range until the tail is first mapped.
+	// Translations of other file data are into fs.mf.
 	// +checklocks:inlineTailMu
-	inlineTail memmap.FileRange
+	inlineTail pgalloc.MemoryFileAllocatedRange
 
 	// locks supports POSIX and BSD style locks.
 	locks vfs.FileLocks
@@ -419,9 +416,7 @@ func (i *inode) DecRef(ctx context.Context) {
 	i.inodeRefs.DecRef(func() {
 		ib.removeInodeLocked(nid) // +checklocksforce: ib.mu is locked above.
 		i.inlineTailMu.Lock()
-		if i.inlineTail.Length() != 0 {
-			i.fs.memoryFile.DecRef(i.inlineTail)
-		}
+		i.inlineTail.Destroy()
 		i.inlineTailMu.Unlock()
 	})
 }

@@ -555,6 +555,7 @@ func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentr
 	switch ft := i.filemode().FileType(); ft {
 	case linux.S_IFREG:
 		regularFD := &regularFileFD{}
+		regularFD.data.Init(&regularFD.dataMu)
 		fd = &(regularFD.fileDescription)
 		fdImpl = regularFD
 		opcode = linux.FUSE_OPEN

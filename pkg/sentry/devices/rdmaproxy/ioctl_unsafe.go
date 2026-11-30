@@ -33,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
-	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -150,7 +149,8 @@ func MirrorAppPages(t *kernel.Task, addr, length uint64) (*MirroredPages, uintpt
 	mOwned := false
 	if len(prs) == 1 {
 		pr := prs[0]
-		ims, err := pr.File.MapInternal(memmap.FileRange{Start: pr.Offset, End: pr.Offset + uint64(pr.Source.Length())}, at)
+		fr := pr.FileRange()
+		_, ims, err := pr.File.MapInternal(fr, fr, at)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -173,7 +173,8 @@ func MirrorAppPages(t *kernel.Task, addr, length uint64) (*MirroredPages, uintpt
 		})
 		sentryAddr := m
 		for _, pr := range prs {
-			ims, err := pr.File.MapInternal(memmap.FileRange{Start: pr.Offset, End: pr.Offset + uint64(pr.Source.Length())}, at)
+			fr := pr.FileRange()
+			_, ims, err := pr.File.MapInternal(fr, fr, at)
 			if err != nil {
 				return nil, 0, err
 			}

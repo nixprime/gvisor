@@ -27,6 +27,10 @@ func (fRes *futureResponse) afterLoad(goContext.Context) {
 	fRes.ch = make(chan struct{})
 }
 
+func (fd *regularFileFD) afterLoad(goContext.Context) {
+	fd.data.Init(&fd.dataMu)
+}
+
 func (conn *connection) afterLoad(goContext.Context) {
 	if conn.hostTransport {
 		// The host FD was not carried across the checkpoint, and the

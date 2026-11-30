@@ -81,6 +81,11 @@ func (i *inode) loadDefaultACL(_ goContext.Context, defaultACL *vfs.PosixACL) {
 	i.defaultACL.Store(defaultACL)
 }
 
+// afterLoad is invoked by stateify.
+func (rf *regularFile) afterLoad(goContext.Context) {
+	rf.data.Init(&rf.dataMu)
+}
+
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions) error {
 	resourceID := fs.mf.ResourceID()

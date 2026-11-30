@@ -117,14 +117,13 @@ func (c *driftingClocks) GetTime(id sentrytime.ClockID) (int64, error) {
 // readVDSOParams returns the parameters in the VDSO parameter page.
 func readVDSOParams(tb testing.TB, params *VDSOParamPage) vdsoParams {
 	tb.Helper()
-	paramPage, err := params.access()
-	if err != nil {
-		tb.Fatalf("failed to access VDSO parameter page: %v", err)
-	}
 	var p vdsoParams
 	buf := make([]byte, p.SizeBytes())
-	// Skip the sequence counter.
-	if _, err := safemem.Copy(safemem.BlockFromSafeSlice(buf), paramPage.DropFirst(8)); err != nil {
+	if err := params.withAccess(hostarch.Read, func(paramPage safemem.Block) error {
+		// Skip the sequence counter.
+		_, err := safemem.Copy(safemem.BlockFromSafeSlice(buf), paramPage.DropFirst(8))
+		return err
+	}); err != nil {
 		tb.Fatalf("failed to read VDSO parameter page: %v", err)
 	}
 	p.UnmarshalUnsafe(buf)
@@ -136,11 +135,12 @@ func readVDSOParams(tb testing.TB, params *VDSOParamPage) vdsoParams {
 func stateTestClocklessTimekeeper(tb testing.TB) (*Timekeeper, *VDSOParamPage) {
 	ctx := contexttest.Context(tb)
 	mf := pgalloc.MemoryFileFromContext(ctx)
-	fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.Anonymous})
-	if err != nil {
+	alloc := &pgalloc.MemoryFileAllocatedRange{}
+	if err := alloc.Allocate(mf, uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.Anonymous}); err != nil {
 		tb.Fatalf("failed to allocate memory: %v", err)
 	}
-	params := NewVDSOParamPage(mf, fr)
+	tb.Cleanup(alloc.Destroy)
+	params := NewVDSOParamPage(alloc, 0)
 	return &Timekeeper{}, params
 }
 

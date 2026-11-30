@@ -27,7 +27,6 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
-	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -106,7 +105,7 @@ type syscallThread struct {
 
 	// stackRange is the range for the sentry syscall message in the memory
 	// file.
-	stackRange memmap.FileRange
+	stackRange pgalloc.MemoryFileAllocatedRange
 
 	// sentryAddr is the address of the shared memory region in the Sentry
 	// address space.
@@ -134,15 +133,14 @@ func (t *syscallThread) init(seccompNotify bool) error {
 		Kind: usage.System,
 		Dir:  pgalloc.TopDown,
 	}
-	fr, err := t.subproc.memoryFile.Allocate(uint64(syscallThreadMessageSize), opts)
-	if err != nil {
+	if err := t.stackRange.Allocate(t.subproc.memoryFile, uint64(syscallThreadMessageSize), opts); err != nil {
 		t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 		return err
 	}
 
-	t.stackRange = fr
+	fr := t.stackRange.FileRange()
 	t.stubAddr = stubSysmsgStack + sysmsg.PerThreadMemSize*uintptr(t.thread.sysmsgStackID)
-	err = t.mapMessageIntoStub()
+	err := t.mapMessageIntoStub()
 	if err != nil {
 		t.destroy()
 		return err
@@ -162,7 +160,7 @@ func (t *syscallThread) init(seccompNotify bool) error {
 		syscallThreadMessageSize,
 		unix.PROT_WRITE|unix.PROT_READ,
 		unix.MAP_SHARED|unix.MAP_FILE,
-		uintptr(t.subproc.memoryFile.FD()), uintptr(fr.Start))
+		t.subproc.memoryFile.File().Fd(), uintptr(fr.Start))
 	if errno != 0 {
 		t.destroy()
 		return fmt.Errorf("mmap failed: %v", errno)
@@ -190,11 +188,11 @@ func (t *syscallThread) destroy() {
 			arch.SyscallArgument{Value: t.stubAddr},
 			arch.SyscallArgument{Value: syscallThreadMessageSize})
 		if err != nil {
-			t.thread.Warningf("Cannot unmap the syscall thread message from the stub, keeping %v and stack ID %d out of use: %v", t.stackRange, t.thread.sysmsgStackID, err)
+			t.thread.Warningf("Cannot unmap the syscall thread message from the stub, keeping %v and stack ID %d out of use: %v", t.stackRange.FileRange(), t.thread.sysmsgStackID, err)
 			return
 		}
 	}
-	t.subproc.memoryFile.DecRef(t.stackRange)
+	t.stackRange.Destroy()
 	t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 }
 
@@ -220,14 +218,15 @@ func (t *syscallThread) installSeccompNotify() error {
 
 // mapMessageIntoStub maps the syscall message into the stub process address space.
 func (t *syscallThread) mapMessageIntoStub() error {
+	fr := t.stackRange.FileRange()
 	// Map sentryMessage as read-only.
 	_, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, unix.SYS_MMAP,
 		arch.SyscallArgument{Value: t.stubAddr},
 		arch.SyscallArgument{Value: uintptr(hostarch.PageSize)},
 		arch.SyscallArgument{Value: uintptr(unix.PROT_READ)},
 		arch.SyscallArgument{Value: unix.MAP_SHARED | unix.MAP_FILE | unix.MAP_FIXED},
-		arch.SyscallArgument{Value: uintptr(t.subproc.memoryFile.FD())},
-		arch.SyscallArgument{Value: uintptr(t.stackRange.Start)})
+		arch.SyscallArgument{Value: t.subproc.memoryFile.File().Fd()},
+		arch.SyscallArgument{Value: uintptr(fr.Start)})
 	if err != nil {
 		return err
 	}
@@ -237,8 +236,8 @@ func (t *syscallThread) mapMessageIntoStub() error {
 		arch.SyscallArgument{Value: uintptr(hostarch.PageSize)},
 		arch.SyscallArgument{Value: uintptr(unix.PROT_READ | unix.PROT_WRITE)},
 		arch.SyscallArgument{Value: unix.MAP_SHARED | unix.MAP_FILE | unix.MAP_FIXED},
-		arch.SyscallArgument{Value: uintptr(t.subproc.memoryFile.FD())},
-		arch.SyscallArgument{Value: uintptr(t.stackRange.Start + uint64(hostarch.PageSize))})
+		arch.SyscallArgument{Value: t.subproc.memoryFile.File().Fd()},
+		arch.SyscallArgument{Value: uintptr(fr.Start + uint64(hostarch.PageSize))})
 	return err
 }
 
