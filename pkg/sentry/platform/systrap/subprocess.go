@@ -127,7 +127,6 @@ const (
 
 // subprocess is a collection of threads being traced.
 type subprocess struct {
-	platform.NoAddressSpaceIO
 	subprocessRefs
 
 	// requests is used to signal creation of new threads.

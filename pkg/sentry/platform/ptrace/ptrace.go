@@ -276,11 +276,6 @@ func NewWithOptions(opts platform.Options) (*PTrace, error) {
 	}, nil
 }
 
-// SupportsAddressSpaceIO implements platform.Platform.SupportsAddressSpaceIO.
-func (*PTrace) SupportsAddressSpaceIO() bool {
-	return false
-}
-
 // MapUnit implements platform.Platform.MapUnit.
 func (*PTrace) MapUnit() uint64 {
 	// The host kernel manages page tables and arbitrary-sized mappings

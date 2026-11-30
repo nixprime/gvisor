@@ -370,11 +370,6 @@ func New(opts platform.Options) (*Systrap, error) {
 	}, nil
 }
 
-// SupportsAddressSpaceIO implements platform.Platform.SupportsAddressSpaceIO.
-func (*Systrap) SupportsAddressSpaceIO() bool {
-	return false
-}
-
 // MapUnit implements platform.Platform.MapUnit.
 func (*Systrap) MapUnit() uint64 {
 	// The host kernel manages page tables and arbitrary-sized mappings

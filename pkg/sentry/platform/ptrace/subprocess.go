@@ -138,8 +138,6 @@ func (tp *threadPool) lookupOrCreate(currentTID int32, newThread func() *thread)
 
 // subprocess is a collection of threads being traced.
 type subprocess struct {
-	platform.NoAddressSpaceIO
-
 	// requests is used to signal creation of new threads.
 	requests chan chan *thread
 

@@ -44,7 +44,6 @@ func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context) error {
 // afterLoad is invoked by stateify.
 func (mm *MemoryManager) afterLoad(ctx goContext.Context) {
 	mm.mf = pgalloc.MemoryFileFromContext(ctx)
-	mm.haveASIO = mm.p.SupportsAddressSpaceIO()
 	if mm.users.Load() != 0 {
 		as, err := mm.p.NewAddressSpace(platform.AddressSpaceOptions{
 			DisableSyscallPatching: mm.syscallPatchingDisabled, // +checklocksforce: Restore is exclusive.

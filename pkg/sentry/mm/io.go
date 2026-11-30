@@ -22,47 +22,8 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
-	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
-)
-
-// There are two supported ways to copy data to/from application virtual
-// memory:
-//
-// 1. Internally-mapped copying: Determine the memmap.File that backs the
-// copied-to/from virtual address, obtain a mapping of its pages, and read or
-// write to the mapping.
-//
-// 2. AddressSpace copying: If platform.Platform.SupportsAddressSpaceIO() is
-// true, AddressSpace permissions are applicable, and an AddressSpace is
-// available, copy directly through the AddressSpace, handling faults as
-// needed.
-//
-// (Given that internally-mapped copying requires that backing memory is always
-// implemented using a host file descriptor, we could also preadv/pwritev to it
-// instead. But this would incur a host syscall for each use of the mapped
-// page, whereas mmap is a one-time cost.)
-//
-// The fixed overhead of internally-mapped copying is expected to be higher
-// than that of AddressSpace copying since the former always needs to translate
-// addresses, whereas the latter only needs to do so when faults occur.
-// However, the throughput of internally-mapped copying is expected to be
-// somewhat higher than that of AddressSpace copying due to the high cost of
-// page faults and because implementations of the latter usually rely on
-// safecopy, which doesn't use AVX registers. So we prefer to use AddressSpace
-// copying (when available) for smaller copies, and switch to internally-mapped
-// copying once a size threshold is exceeded.
-const (
-	// copyMapMinBytes is the size threshold for switching to internally-mapped
-	// copying in CopyOut, CopyIn, and ZeroOut.
-	copyMapMinBytes = 32 << 10 // 32 KB
-
-	// rwMapMinBytes is the size threshold for switching to internally-mapped
-	// copying in CopyOutFrom and CopyInTo. It's lower than copyMapMinBytes
-	// since AddressSpace copying in this case requires additional buffering;
-	// see CopyOutFrom for details.
-	rwMapMinBytes = 512
 )
 
 // CheckIORange is similar to hostarch.Addr.ToRange, but applies bounds checks
@@ -100,10 +61,6 @@ func (mm *MemoryManager) checkIOVec(ars hostarch.AddrRangeSeq) (hostarch.AddrRan
 	return hostarch.AddrRangeSeqFromSlice(res), true
 }
 
-func (mm *MemoryManager) asioEnabled(opts usermem.IOOpts) bool {
-	return mm.haveASIO && !opts.IgnorePermissions
-}
-
 // translateIOError converts errors to EFAULT, as is usually reported for all
 // I/O errors originating from MM in Linux.
 func translateIOError(ctx context.Context, err error) error {
@@ -130,47 +87,11 @@ func (mm *MemoryManager) CopyOut(ctx context.Context, addr hostarch.Addr, src []
 		return 0, nil
 	}
 
-	// Do AddressSpace IO if applicable.
-	if mm.asioEnabled(opts) && len(src) < copyMapMinBytes {
-		return mm.asCopyOut(ctx, ar, src, opts)
-	}
-
-	// Go through internal mappings.
 	// NOTE(gvisor.dev/issue/10331): Using mm.withInternalMappings() here means
 	// that if we encounter any memmap.BufferedIOFallbackErrs, this copy will
 	// traverse an unnecessary layer of buffering. This can be fixed by
 	// inlining mm.withInternalMappings() and passing src subslices directly to
 	// memmap.File.BufferWriteAt().
-	return mm.imCopyOut(ctx, ar, src, opts)
-}
-
-// +checklocksexclude:mm.mappingMu
-// +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) asCopyOut(ctx context.Context, ar hostarch.AddrRange, src []byte, opts usermem.IOOpts) (int, error) {
-	var done int
-	for {
-		n, err := mm.as.CopyOut(ar.Start+hostarch.Addr(done), src[done:])
-		done += n
-		if err == nil {
-			return done, nil
-		}
-		if f, ok := err.(platform.SegmentationFault); ok {
-			if err := mm.handleASIOFault(ctx, f.Addr, ar, hostarch.Write); err != nil {
-				return done, err
-			}
-			continue
-		}
-		if _, ok := err.(platform.AddressSpaceIOUnavailable); ok {
-			// Fall back to using internal mappings.
-			return mm.imCopyOut(ctx, hostarch.AddrRange{ar.Start + hostarch.Addr(done), ar.End}, src[done:], opts)
-		}
-		return done, translateIOError(ctx, err)
-	}
-}
-
-// +checklocksexclude:mm.mappingMu
-// +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) imCopyOut(ctx context.Context, ar hostarch.AddrRange, src []byte, opts usermem.IOOpts) (int, error) {
 	n64, err := mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
 		n, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)))
 		return n, translateIOError(ctx, err)
@@ -192,47 +113,11 @@ func (mm *MemoryManager) CopyIn(ctx context.Context, addr hostarch.Addr, dst []b
 		return 0, nil
 	}
 
-	// Do AddressSpace IO if applicable.
-	if mm.asioEnabled(opts) && len(dst) < copyMapMinBytes {
-		return mm.asCopyIn(ctx, ar, dst, opts)
-	}
-
-	// Go through internal mappings.
 	// NOTE(gvisor.dev/issue/10331): Using mm.withInternalMappings() here means
 	// that if we encounter any memmap.BufferedIOFallbackErrs, this copy will
 	// traverse an unnecessary layer of buffering. This can be fixed by
 	// inlining mm.withInternalMappings() and passing dst subslices directly to
 	// memmap.File.BufferReadAt().
-	return mm.imCopyIn(ctx, ar, dst, opts)
-}
-
-// +checklocksexclude:mm.mappingMu
-// +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) asCopyIn(ctx context.Context, ar hostarch.AddrRange, dst []byte, opts usermem.IOOpts) (int, error) {
-	var done int
-	for {
-		n, err := mm.as.CopyIn(ar.Start+hostarch.Addr(done), dst[done:])
-		done += n
-		if err == nil {
-			return done, nil
-		}
-		if f, ok := err.(platform.SegmentationFault); ok {
-			if err := mm.handleASIOFault(ctx, f.Addr, ar, hostarch.Read); err != nil {
-				return done, err
-			}
-			continue
-		}
-		if _, ok := err.(platform.AddressSpaceIOUnavailable); ok {
-			// Fall back to using internal mappings.
-			return mm.imCopyIn(ctx, hostarch.AddrRange{ar.Start + hostarch.Addr(done), ar.End}, dst[done:], opts)
-		}
-		return done, translateIOError(ctx, err)
-	}
-}
-
-// +checklocksexclude:mm.mappingMu
-// +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) imCopyIn(ctx context.Context, ar hostarch.AddrRange, dst []byte, opts usermem.IOOpts) (int, error) {
 	n64, err := mm.withInternalMappings(ctx, ar, hostarch.Read, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
 		n, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(dst)), ims)
 		return n, translateIOError(ctx, err)
@@ -254,42 +139,6 @@ func (mm *MemoryManager) ZeroOut(ctx context.Context, addr hostarch.Addr, toZero
 		return 0, nil
 	}
 
-	// Do AddressSpace IO if applicable.
-	if mm.asioEnabled(opts) && toZero < copyMapMinBytes {
-		return mm.asZeroOut(ctx, ar, opts)
-	}
-
-	// Go through internal mappings.
-	return mm.imZeroOut(ctx, ar, opts)
-}
-
-// +checklocksexclude:mm.mappingMu
-// +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) asZeroOut(ctx context.Context, ar hostarch.AddrRange, opts usermem.IOOpts) (int64, error) {
-	var done int64
-	for {
-		n, err := mm.as.ZeroOut(ar.Start+hostarch.Addr(done), uintptr(int64(ar.Length())-done))
-		done += int64(n)
-		if err == nil {
-			return done, nil
-		}
-		if f, ok := err.(platform.SegmentationFault); ok {
-			if err := mm.handleASIOFault(ctx, f.Addr, ar, hostarch.Write); err != nil {
-				return done, err
-			}
-			continue
-		}
-		if _, ok := err.(platform.AddressSpaceIOUnavailable); ok {
-			// Fall back to using internal mappings.
-			return mm.imZeroOut(ctx, hostarch.AddrRange{ar.Start + hostarch.Addr(done), ar.End}, opts)
-		}
-		return done, translateIOError(ctx, err)
-	}
-}
-
-// +checklocksexclude:mm.mappingMu
-// +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) imZeroOut(ctx context.Context, ar hostarch.AddrRange, opts usermem.IOOpts) (int64, error) {
 	return mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, func(dsts safemem.BlockSeq) (uint64, error) {
 		n, err := safemem.ZeroSeq(dsts)
 		return n, translateIOError(ctx, err)
@@ -311,38 +160,6 @@ func (mm *MemoryManager) CopyOutFrom(ctx context.Context, ars hostarch.AddrRange
 		return 0, nil
 	}
 
-	// Do AddressSpace IO if applicable.
-	if mm.asioEnabled(opts) && ars.NumBytes() < rwMapMinBytes {
-		// We have to introduce a buffered copy, instead of just passing a
-		// safemem.BlockSeq representing addresses in the AddressSpace to src.
-		// This is because usermem.IO.CopyOutFrom() guarantees that it calls
-		// src.ReadToBlocks() at most once, which is incompatible with handling
-		// faults between calls. In the future, this is probably best resolved
-		// by introducing a CopyOutFrom variant or option that allows it to
-		// call src.ReadToBlocks() any number of times.
-		//
-		// This issue applies to CopyInTo as well.
-		buf := make([]byte, int(ars.NumBytes()))
-		bufN, bufErr := src.ReadToBlocks(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)))
-		var done int64
-		for done < int64(bufN) {
-			ar := ars.Head()
-			rem := int64(bufN) - done
-			if int64(ar.Length()) > rem {
-				ar = hostarch.AddrRange{ar.Start, ar.Start + hostarch.Addr(rem)}
-			}
-			n, err := mm.asCopyOut(ctx, ar, buf[int(done):int(done+int64(ar.Length()))], opts)
-			done += int64(n)
-			if err != nil {
-				return done, err
-			}
-			ars = ars.Tail()
-		}
-		// Do not convert errors returned by src to EFAULT.
-		return done, bufErr
-	}
-
-	// Go through internal mappings.
 	return mm.withVecInternalMappings(ctx, ars, hostarch.Write, opts.IgnorePermissions, src.ReadToBlocks)
 }
 
@@ -361,33 +178,6 @@ func (mm *MemoryManager) CopyInTo(ctx context.Context, ars hostarch.AddrRangeSeq
 		return 0, nil
 	}
 
-	// Do AddressSpace IO if applicable.
-	if mm.asioEnabled(opts) && ars.NumBytes() < rwMapMinBytes {
-		buf := make([]byte, int(ars.NumBytes()))
-		var done int
-		var bufErr error
-		for !ars.IsEmpty() {
-			ar := ars.Head()
-			var n int
-			n, bufErr = mm.asCopyIn(ctx, ar, buf[done:done+int(ar.Length())], opts)
-			done += n
-			if bufErr != nil {
-				break
-			}
-			ars = ars.Tail()
-		}
-		if done == 0 {
-			return int64(done), bufErr
-		}
-		n, err := dst.WriteFromBlocks(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf[:done])))
-		if err != nil {
-			return int64(n), err
-		}
-		// Do not convert errors returned by dst to EFAULT.
-		return int64(n), bufErr
-	}
-
-	// Go through internal mappings.
 	return mm.withVecInternalMappings(ctx, ars, hostarch.Read, opts.IgnorePermissions, dst.WriteFromBlocks)
 }
 
@@ -428,28 +218,6 @@ func (mm *MemoryManager) SwapUint32(ctx context.Context, addr hostarch.Addr, new
 		return 0, linuxerr.EFAULT
 	}
 
-	// Do AddressSpace IO if applicable.
-	if mm.asioEnabled(opts) {
-		for {
-			old, err := mm.as.SwapUint32(ar.Start, new)
-			if err == nil {
-				return old, nil
-			}
-			if f, ok := err.(platform.SegmentationFault); ok {
-				if err := mm.handleASIOFault(ctx, f.Addr, ar, hostarch.ReadWrite); err != nil {
-					return 0, err
-				}
-				continue
-			}
-			if _, ok := err.(platform.AddressSpaceIOUnavailable); ok {
-				// Fall back to using internal mappings.
-				break
-			}
-			return 0, translateIOError(ctx, err)
-		}
-	}
-
-	// Go through internal mappings.
 	var old uint32
 	_, err := mm.withInternalMappings(ctx, ar, hostarch.ReadWrite, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
 		if ims.NumBlocks() != 1 || ims.NumBytes() != 4 {
@@ -478,28 +246,6 @@ func (mm *MemoryManager) CompareAndSwapUint32(ctx context.Context, addr hostarch
 		return 0, linuxerr.EFAULT
 	}
 
-	// Do AddressSpace IO if applicable.
-	if mm.asioEnabled(opts) {
-		for {
-			prev, err := mm.as.CompareAndSwapUint32(ar.Start, old, new)
-			if err == nil {
-				return prev, nil
-			}
-			if f, ok := err.(platform.SegmentationFault); ok {
-				if err := mm.handleASIOFault(ctx, f.Addr, ar, hostarch.ReadWrite); err != nil {
-					return 0, err
-				}
-				continue
-			}
-			if _, ok := err.(platform.AddressSpaceIOUnavailable); ok {
-				// Fall back to using internal mappings.
-				break
-			}
-			return 0, translateIOError(ctx, err)
-		}
-	}
-
-	// Go through internal mappings.
 	var prev uint32
 	_, err := mm.withInternalMappings(ctx, ar, hostarch.ReadWrite, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
 		if ims.NumBlocks() != 1 || ims.NumBytes() != 4 {
@@ -528,28 +274,6 @@ func (mm *MemoryManager) LoadUint32(ctx context.Context, addr hostarch.Addr, opt
 		return 0, linuxerr.EFAULT
 	}
 
-	// Do AddressSpace IO if applicable.
-	if mm.asioEnabled(opts) {
-		for {
-			val, err := mm.as.LoadUint32(ar.Start)
-			if err == nil {
-				return val, nil
-			}
-			if f, ok := err.(platform.SegmentationFault); ok {
-				if err := mm.handleASIOFault(ctx, f.Addr, ar, hostarch.Read); err != nil {
-					return 0, err
-				}
-				continue
-			}
-			if _, ok := err.(platform.AddressSpaceIOUnavailable); ok {
-				// Fall back to using internal mappings.
-				break
-			}
-			return 0, translateIOError(ctx, err)
-		}
-	}
-
-	// Go through internal mappings.
 	var val uint32
 	_, err := mm.withInternalMappings(ctx, ar, hostarch.Read, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
 		if ims.NumBlocks() != 1 || ims.NumBytes() != 4 {
@@ -566,59 +290,6 @@ func (mm *MemoryManager) LoadUint32(ctx context.Context, addr hostarch.Addr, opt
 		return 4, nil
 	})
 	return val, err
-}
-
-// handleASIOFault handles a page fault at address addr for an AddressSpaceIO
-// operation spanning ioar.
-//
-// Preconditions:
-//   - mm.as != nil.
-//   - ioar.Length() != 0.
-//   - ioar.Contains(addr).
-//
-// +checklocksexclude:mm.mappingMu
-// +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) handleASIOFault(ctx context.Context, addr hostarch.Addr, ioar hostarch.AddrRange, at hostarch.AccessType) error {
-	// Try to map all remaining pages in the I/O operation. This RoundUp can't
-	// overflow because otherwise it would have been caught by CheckIORange.
-	end, _ := ioar.End.RoundUp()
-	ar := hostarch.AddrRange{addr.RoundDown(), end}
-
-	// Don't bother trying existingPMAsLocked; in most cases, if we did have
-	// existing pmas, we wouldn't have faulted.
-
-	// Ensure that we have usable vmas. Here and below, only return early if we
-	// can't map the first (faulting) page; failure to map later pages are
-	// silently ignored. This maximizes partial success.
-	mm.mappingMu.RLock()
-	vseg, vend, err := mm.getVMAsLocked(ctx, ar, at, false)
-	if vendaddr := vend.Start(); vendaddr < ar.End {
-		if vendaddr <= ar.Start {
-			mm.mappingMu.RUnlock()
-			return translateIOError(ctx, err)
-		}
-		ar.End = vendaddr
-	}
-
-	// Ensure that we have usable pmas.
-	mm.activeMu.Lock()
-	pseg, pend, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
-	mm.mappingMu.RUnlock()
-	if pendaddr := pend.Start(); pendaddr < ar.End {
-		if pendaddr <= ar.Start {
-			mm.activeMu.Unlock()
-			return translateIOError(ctx, err)
-		}
-		ar.End = pendaddr
-	}
-
-	// Downgrade to a read-lock on activeMu since we don't need to mutate pmas
-	// anymore.
-	mm.activeMu.DowngradeLock()
-	defer mm.activeMu.RUnlock()
-
-	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
-	return translateIOError(ctx, err)
 }
 
 // withInternalMappings ensures that pmas exist for all addresses in ar,

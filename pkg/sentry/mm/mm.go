@@ -65,13 +65,6 @@ type MemoryManager struct {
 	// mf is immutable.
 	mf *pgalloc.MemoryFile `state:"nosave"`
 
-	// haveASIO is the cached result of p.SupportsAddressSpaceIO(). Aside from
-	// eliminating an indirect call in the hot I/O path, this makes
-	// MemoryManager.asioEnabled() a leaf function, allowing it to be inlined.
-	//
-	// haveASIO is immutable.
-	haveASIO bool `state:"nosave"`
-
 	// These control MemoryFile allocation granularity for MAP_PRIVATE
 	// mappings, and are immutable.
 	//

@@ -39,13 +39,6 @@ import (
 // Platform provides abstractions for execution contexts (Context,
 // AddressSpace).
 type Platform interface {
-	// SupportsAddressSpaceIO returns true if AddressSpaces returned by this
-	// Platform support AddressSpaceIO methods.
-	//
-	// The value returned by SupportsAddressSpaceIO is guaranteed to remain
-	// unchanged over the lifetime of the Platform.
-	SupportsAddressSpaceIO() bool
-
 	// DetectsCPUPreemption returns true if Contexts returned by the Platform
 	// can reliably return ErrContextCPUPreempted.
 	DetectsCPUPreemption() bool
@@ -417,11 +410,6 @@ type AddressSpace interface {
 	// UserModifiedGS notifies the address space that the user has modified the GS
 	// register.
 	UserModifiedGS(ctx context.Context, mm MemoryManager) error
-
-	// AddressSpaceIO methods are supported iff the associated platform's
-	// Platform.SupportsAddressSpaceIO() == true. AddressSpaces for which this
-	// does not hold may panic if AddressSpaceIO methods are invoked.
-	AddressSpaceIO
 }
 
 // AddressSpaceOptions contains options for Platform.NewAddressSpace.
@@ -432,103 +420,6 @@ type AddressSpaceOptions struct {
 	// Since a MemoryManager acquires a fresh AddressSpace on fork() and after
 	// restore, it must be initialized to match the MemoryManager's state.
 	DisableSyscallPatching bool
-}
-
-// AddressSpaceIO supports IO through the memory mappings installed in an
-// AddressSpace.
-//
-// AddressSpaceIO implementers are responsible for ensuring that address ranges
-// are application-mappable.
-type AddressSpaceIO interface {
-	// CopyOut copies len(src) bytes from src to the memory mapped at addr. It
-	// returns the number of bytes copied. If the number of bytes copied is <
-	// len(src), it returns a non-nil error explaining why.
-	CopyOut(addr hostarch.Addr, src []byte) (int, error)
-
-	// CopyIn copies len(dst) bytes from the memory mapped at addr to dst.
-	// It returns the number of bytes copied. If the number of bytes copied is
-	// < len(dst), it returns a non-nil error explaining why.
-	CopyIn(addr hostarch.Addr, dst []byte) (int, error)
-
-	// ZeroOut sets toZero bytes to 0, starting at addr. It returns the number
-	// of bytes zeroed. If the number of bytes zeroed is < toZero, it returns a
-	// non-nil error explaining why.
-	ZeroOut(addr hostarch.Addr, toZero uintptr) (uintptr, error)
-
-	// SwapUint32 atomically sets the uint32 value at addr to new and returns
-	// the previous value.
-	//
-	// Preconditions: addr must be aligned to a 4-byte boundary.
-	SwapUint32(addr hostarch.Addr, new uint32) (uint32, error)
-
-	// CompareAndSwapUint32 atomically compares the uint32 value at addr to
-	// old; if they are equal, the value in memory is replaced by new. In
-	// either case, the previous value stored in memory is returned.
-	//
-	// Preconditions: addr must be aligned to a 4-byte boundary.
-	CompareAndSwapUint32(addr hostarch.Addr, old, new uint32) (uint32, error)
-
-	// LoadUint32 atomically loads the uint32 value at addr and returns it.
-	//
-	// Preconditions: addr must be aligned to a 4-byte boundary.
-	LoadUint32(addr hostarch.Addr) (uint32, error)
-}
-
-// NoAddressSpaceIO implements AddressSpaceIO methods by panicking.
-type NoAddressSpaceIO struct{}
-
-// CopyOut implements AddressSpaceIO.CopyOut.
-func (NoAddressSpaceIO) CopyOut(addr hostarch.Addr, src []byte) (int, error) {
-	panic("This platform does not support AddressSpaceIO")
-}
-
-// CopyIn implements AddressSpaceIO.CopyIn.
-func (NoAddressSpaceIO) CopyIn(addr hostarch.Addr, dst []byte) (int, error) {
-	panic("This platform does not support AddressSpaceIO")
-}
-
-// ZeroOut implements AddressSpaceIO.ZeroOut.
-func (NoAddressSpaceIO) ZeroOut(addr hostarch.Addr, toZero uintptr) (uintptr, error) {
-	panic("This platform does not support AddressSpaceIO")
-}
-
-// SwapUint32 implements AddressSpaceIO.SwapUint32.
-func (NoAddressSpaceIO) SwapUint32(addr hostarch.Addr, new uint32) (uint32, error) {
-	panic("This platform does not support AddressSpaceIO")
-}
-
-// CompareAndSwapUint32 implements AddressSpaceIO.CompareAndSwapUint32.
-func (NoAddressSpaceIO) CompareAndSwapUint32(addr hostarch.Addr, old, new uint32) (uint32, error) {
-	panic("This platform does not support AddressSpaceIO")
-}
-
-// LoadUint32 implements AddressSpaceIO.LoadUint32.
-func (NoAddressSpaceIO) LoadUint32(addr hostarch.Addr) (uint32, error) {
-	panic("This platform does not support AddressSpaceIO")
-}
-
-// SegmentationFault is an error returned by AddressSpaceIO methods when IO
-// fails due to access of an unmapped page, or a mapped page with insufficient
-// permissions.
-type SegmentationFault struct {
-	// Addr is the address at which the fault occurred.
-	Addr hostarch.Addr
-}
-
-// Error implements error.Error.
-func (f SegmentationFault) Error() string {
-	return fmt.Sprintf("segmentation fault at %#x", f.Addr)
-}
-
-// AddressSpaceIOUnavailable is an error returned by AddressSpaceIO methods
-// when AddressSpaceIO is unavailable for this operation due to implementation
-// limitations, such that the caller should fall back to I/O through other
-// means (rather than returning an error).
-type AddressSpaceIOUnavailable struct{}
-
-// Error implements error.Error.
-func (AddressSpaceIOUnavailable) Error() string {
-	return "platform.AddressSpaceIO currently unavailable"
 }
 
 // SeccompInfo represents seccomp-bpf data for a given platform.

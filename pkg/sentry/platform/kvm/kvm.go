@@ -133,11 +133,6 @@ func New(deviceFile *fd.FD, config Config) (*KVM, error) {
 	}, nil
 }
 
-// SupportsAddressSpaceIO implements platform.Platform.SupportsAddressSpaceIO.
-func (*KVM) SupportsAddressSpaceIO() bool {
-	return false
-}
-
 // MapUnit implements platform.Platform.MapUnit.
 func (*KVM) MapUnit() uint64 {
 	// We greedily creates PTEs in MapFile, so extremely large mappings can

@@ -685,9 +685,7 @@ func (stubPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.Addr
 }
 
 // nopAddressSpace is an address space that maps nothing.
-type nopAddressSpace struct {
-	platform.NoAddressSpaceIO
-}
+type nopAddressSpace struct{}
 
 // MapFile implements platform.AddressSpace.MapFile.
 func (nopAddressSpace) MapFile(hostarch.Addr, memmap.File, memmap.FileRange, hostarch.AccessType, bool) error {

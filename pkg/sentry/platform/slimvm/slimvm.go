@@ -84,11 +84,6 @@ func New(opts platform.Options) (*SlimVM, error) {
 	}, nil
 }
 
-// SupportsAddressSpaceIO implements platform.Platform.SupportsAddressSpaceIO.
-func (*SlimVM) SupportsAddressSpaceIO() bool {
-	return false
-}
-
 // CooperativelySchedulesAddressSpace implements platform.Platform.CooperativelySchedulesAddressSpace.
 func (*SlimVM) CooperativelySchedulesAddressSpace() bool {
 	return false

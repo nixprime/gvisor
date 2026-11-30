@@ -67,8 +67,6 @@ func (ds *dirtySet) mark(c *vCPU) bool {
 
 // addressSpace is a wrapper for PageTables.
 type addressSpace struct {
-	platform.NoAddressSpaceIO
-
 	// mu is the lock for modifications to the address space.
 	//
 	// Note that the page tables themselves are not locked.
