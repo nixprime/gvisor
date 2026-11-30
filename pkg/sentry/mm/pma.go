@@ -417,9 +417,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						pseg = mm.pmas.Insert(pgap, newpmaAR, newpma)
 						pgap = pseg.NextGap()
 					}
-					// The error returned by Translate is only significant if
-					// it occurred before ar.End.
-					if err != nil && vseg.addrRangeOf(ts[len(ts)-1].Source).End < ar.End {
+					if err != nil {
 						return pstart, pgap, err
 					}
 					// Rewind pseg to the first pma inserted and continue the
@@ -594,9 +592,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						pseg = mm.pmas.Insert(pgap, newpmaAR, newpma)
 						pgap = pseg.NextGap()
 					}
-					// The error returned by Translate is only significant if
-					// it occurred before ar.End.
-					if err != nil && pseg.End() < ar.End {
+					if err != nil {
 						return pstart, pgap, err
 					}
 					// Ensure pseg and pgap are correct for the next iteration

@@ -73,8 +73,8 @@ type Mappable interface {
 	// Translate returns the Mappable's current mappings for at least the range
 	// of offsets specified by required, and at most the range of offsets
 	// specified by optional. at is the set of access types that may be
-	// performed using the returned Translations. If not all required offsets
-	// are translated, it returns a non-nil error explaining why.
+	// performed using the returned Translations. It returns a non-nil error
+	// explaining why iff not all required offsets are translated.
 	//
 	// Translations are valid until invalidated by a callback to
 	// MappingSpace.InvalidateTranslations or until the caller removes its
@@ -181,14 +181,18 @@ func CheckTranslateResult(required, optional MappableRange, at hostarch.AccessTy
 			return fmt.Errorf("Translation %+v does not permit all requested access types %v", t, at)
 		}
 	}
-	// If the set of Translations does not cover the entire required range,
-	// Translate must return a non-nil error explaining why.
+	// Translate must return a non-nil error iff the set of Translations does
+	// not cover the entire required range.
 	if terr == nil {
 		if len(ts) == 0 {
 			return fmt.Errorf("no Translations and no error")
 		}
 		if t := ts[len(ts)-1]; !t.Source.Contains(required.End - 1) {
 			return fmt.Errorf("last Translation %+v does not reach end of required range %v, but Translate returned no error", t, required)
+		}
+	} else {
+		if len(ts) != 0 && ts[len(ts)-1].Source.Contains(required.End-1) {
+			return fmt.Errorf("translations %+v cover entire required range %v, but Translate returned error %v", ts, required, terr)
 		}
 	}
 	return nil

@@ -65,7 +65,10 @@ go_library(
 go_test(
     name = "memmap_test",
     size = "small",
-    srcs = ["mapping_set_test.go"],
+    srcs = [
+        "mapping_set_test.go",
+        "memmap_test.go",
+    ],
     embed = [":memmap"],
     deps = ["//pkg/hostarch"],
 )

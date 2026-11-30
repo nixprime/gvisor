@@ -324,16 +324,17 @@ func (m *Endpoint) Translate(ctx context.Context, required, optional memmap.Mapp
 
 	if m.mode&rxRingBuffer != 0 {
 		ts, err = m.rxRingBuffer.AppendTranslation(ctx, required, optional, at, ts)
-	}
-	if m.mode&txRingBuffer != 0 {
+		if err == nil {
+			return ts, nil
+		}
 		// Translate went outside the bounds of the RX ring buffer, which is valid
 		// if there is also a TX ring buffer.
-		if err != nil {
-			if len(ts) > 0 {
-				required.Start = ts[len(ts)-1].Source.End
-				optional.Start = ts[len(ts)-1].Source.End
-			}
+		if len(ts) > 0 {
+			required.Start = ts[len(ts)-1].Source.End
+			optional.Start = ts[len(ts)-1].Source.End
 		}
+	}
+	if m.mode&txRingBuffer != 0 {
 		ts, err = m.txRingBuffer.AppendTranslation(ctx, required, optional, at, ts)
 	}
 	return ts, err
