@@ -255,7 +255,7 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 	newpgend := offsetPageEnd(int64(newSize))
 	if newpgend < oldpgend {
 		rf.mapsMu.Lock()
-		rf.mappings.Invalidate(memmap.MappableRange{newpgend, oldpgend}, memmap.InvalidateOpts{
+		rf.mappings.Invalidate(memmap.MappableRange{newpgend, oldpgend}, memmap.InvalidateTranslationsOpts{
 			// Compare Linux's mm/shmem.c:shmem_setattr() =>
 			// mm/memory.c:unmap_mapping_range(evencows=1).
 			InvalidatePrivate: true,

@@ -502,7 +502,7 @@ type recordingMappingSpace struct {
 	inv []hostarch.AddrRange
 }
 
-func (ms *recordingMappingSpace) Invalidate(ar hostarch.AddrRange, opts memmap.InvalidateOpts) {
+func (ms *recordingMappingSpace) InvalidateTranslations(ar hostarch.AddrRange, opts memmap.InvalidateTranslationsOpts) {
 	ms.inv = append(ms.inv, ar)
 }
 

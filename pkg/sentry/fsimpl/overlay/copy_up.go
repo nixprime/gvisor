@@ -442,7 +442,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		d.dataMu.NestedUnlock(dataIdx)
 		// Without data, the upper file is already empty, so the open's
 		// truncation won't invalidate private copies of lower pages.
-		d.lowerMappings.InvalidateAll(memmap.InvalidateOpts{InvalidatePrivate: skipData})
+		d.lowerMappings.InvalidateAll(memmap.InvalidateTranslationsOpts{InvalidatePrivate: skipData})
 
 		// Remove mappings from the old Mappable.
 		for seg := d.lowerMappings.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {

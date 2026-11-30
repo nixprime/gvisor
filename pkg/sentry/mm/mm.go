@@ -186,10 +186,10 @@ type MemoryManager struct {
 	// locking.
 	as platform.AddressSpace `state:"nosave"`
 
-	// If captureInvalidations is true, calls to MM.Invalidate() are recorded
-	// in capturedInvalidations rather than being applied immediately to pmas.
-	// This is to avoid a race condition in MM.Fork(); see that function for
-	// details.
+	// If captureInvalidations is true, calls to MM.InvalidateTranslations() are
+	// recorded in capturedInvalidations rather than being applied immediately to
+	// pmas. This is to avoid a race condition in MM.Fork(); see that function
+	// for details.
 	//
 	// Neither field needs to be saved since captureInvalidations is only
 	// enabled during MM.Fork(), during which saving can't occur.
@@ -427,8 +427,9 @@ type pma struct {
 	// private is true if this pma represents private memory.
 	//
 	// If private is true, file must be MemoryManager.mfp.MemoryFile(), and
-	// calls to Invalidate for which memmap.InvalidateOpts.InvalidatePrivate is
-	// false should ignore the pma.
+	// calls to InvalidateTranslations for which
+	// memmap.InvalidateTranslationsOpts.InvalidatePrivate is false should ignore
+	// the pma.
 	//
 	// If private is false, this pma caches a translation from the
 	// corresponding vma's memmap.Mappable.Translate.
@@ -448,5 +449,5 @@ type pma struct {
 
 type invalidateArgs struct {
 	ar   hostarch.AddrRange
-	opts memmap.InvalidateOpts
+	opts memmap.InvalidateTranslationsOpts
 }

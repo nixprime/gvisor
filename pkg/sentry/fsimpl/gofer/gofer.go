@@ -1726,7 +1726,7 @@ func (i *inode) updateSizeAndUnlockDataMuLocked(newSize uint64) {
 		newpgend, _ := hostarch.PageRoundUp(newSize)
 		if oldpgend != newpgend {
 			i.mapsMu.Lock()
-			i.mappings.Invalidate(memmap.MappableRange{Start: newpgend, End: oldpgend}, memmap.InvalidateOpts{
+			i.mappings.Invalidate(memmap.MappableRange{Start: newpgend, End: oldpgend}, memmap.InvalidateTranslationsOpts{
 				// Compare Linux's mm/truncate.c:truncate_setsize() =>
 				// truncate_pagecache() =>
 				// mm/memory.c:unmap_mapping_range(evencows=1).
@@ -2532,7 +2532,7 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 		// to d.Translate(). This requires holding d.inode.mapsMu, which precedes
 		// d.inode.handleMu in the lock order.
 		d.inode.mapsMu.Lock()
-		d.inode.mappings.InvalidateAll(memmap.InvalidateOpts{})
+		d.inode.mappings.InvalidateAll(memmap.InvalidateTranslationsOpts{})
 		d.inode.mapsMu.Unlock()
 	}
 	for _, fd := range fdsToClose {

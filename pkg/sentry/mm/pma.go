@@ -675,10 +675,10 @@ func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterat
 	return true
 }
 
-// Invalidate implements memmap.MappingSpace.Invalidate.
+// InvalidateTranslations implements memmap.MappingSpace.InvalidateTranslations.
 //
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) Invalidate(ar hostarch.AddrRange, opts memmap.InvalidateOpts) {
+func (mm *MemoryManager) InvalidateTranslations(ar hostarch.AddrRange, opts memmap.InvalidateTranslationsOpts) {
 	if checkInvariants {
 		if !ar.WellFormed() || ar.Length() == 0 || !ar.IsPageAligned() {
 			panic(fmt.Sprintf("invalid ar: %v", ar))

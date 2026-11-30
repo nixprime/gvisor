@@ -367,7 +367,7 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	}
 	mr := memmap.MappableRange{pgstart, pgend}
 	d.inode.mapsMu.Lock()
-	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
+	d.inode.mappings.Invalidate(mr, memmap.InvalidateTranslationsOpts{})
 	d.inode.mapsMu.Unlock()
 
 	rw := getHandleReadWriter(ctx, &fd.handle, offset)
@@ -515,7 +515,7 @@ func (fd *specialFileFD) InvalidateUnsavable(ctx context.Context) error {
 	d := fd.dentry()
 	d.inode.mapsMu.Lock()
 	defer d.inode.mapsMu.Unlock()
-	d.inode.mappings.InvalidateAll(memmap.InvalidateOpts{})
+	d.inode.mappings.InvalidateAll(memmap.InvalidateTranslationsOpts{})
 	return nil
 }
 

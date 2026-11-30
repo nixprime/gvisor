@@ -32,7 +32,7 @@ func (n *testMappingSpace) reset() {
 	n.inv = []hostarch.AddrRange{}
 }
 
-func (n *testMappingSpace) Invalidate(ar hostarch.AddrRange, opts InvalidateOpts) {
+func (n *testMappingSpace) InvalidateTranslations(ar hostarch.AddrRange, opts InvalidateTranslationsOpts) {
 	n.inv = append(n.inv, ar)
 }
 
@@ -129,7 +129,7 @@ func TestInvalidateWholeMapping(t *testing.T) {
 	// Mappings:
 	// [0x10000, 0x11000) => [0, 0x1000)
 	t.Log(&set)
-	set.Invalidate(MappableRange{0, 0x1000}, InvalidateOpts{})
+	set.Invalidate(MappableRange{0, 0x1000}, InvalidateTranslationsOpts{})
 	if got, want := ms.inv, []hostarch.AddrRange{{Start: 0x10000, End: 0x11000}}; !slices.Equal(got, want) {
 		t.Errorf("Invalidate: got %+v, wanted %+v", got, want)
 	}
@@ -143,7 +143,7 @@ func TestInvalidatePartialMapping(t *testing.T) {
 	// Mappings:
 	// [0x10000, 0x13000) => [0, 0x3000)
 	t.Log(&set)
-	set.Invalidate(MappableRange{0x1000, 0x2000}, InvalidateOpts{})
+	set.Invalidate(MappableRange{0x1000, 0x2000}, InvalidateTranslationsOpts{})
 	if got, want := ms.inv, []hostarch.AddrRange{{Start: 0x11000, End: 0x12000}}; !slices.Equal(got, want) {
 		t.Errorf("Invalidate: got %+v, wanted %+v", got, want)
 	}
@@ -159,7 +159,7 @@ func TestInvalidateMultipleMappings(t *testing.T) {
 	// [0x10000, 0x11000) => [0, 0x1000)
 	// [0x12000, 0x13000) => [0x2000, 0x3000)
 	t.Log(&set)
-	set.Invalidate(MappableRange{0, 0x3000}, InvalidateOpts{})
+	set.Invalidate(MappableRange{0, 0x3000}, InvalidateTranslationsOpts{})
 	if got, want := ms.inv, []hostarch.AddrRange{{Start: 0x10000, End: 0x11000}, {Start: 0x20000, End: 0x21000}}; !slices.Equal(got, want) {
 		t.Errorf("Invalidate: got %+v, wanted %+v", got, want)
 	}
@@ -176,7 +176,7 @@ func TestInvalidateOverlappingMappings(t *testing.T) {
 	// ms1:[0x10000, 0x12000) => [0, 0x2000)
 	// ms2:[0x11000, 0x13000) => [0x1000, 0x3000)
 	t.Log(&set)
-	set.Invalidate(MappableRange{0x1000, 0x2000}, InvalidateOpts{})
+	set.Invalidate(MappableRange{0x1000, 0x2000}, InvalidateTranslationsOpts{})
 	if got, want := ms1.inv, []hostarch.AddrRange{{Start: 0x11000, End: 0x12000}}; !slices.Equal(got, want) {
 		t.Errorf("Invalidate: ms1: got %+v, wanted %+v", got, want)
 	}
@@ -275,7 +275,7 @@ func TestInvalidateEmptyOrMalformedRange(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ms.reset()
-			set.Invalidate(tc.mr, InvalidateOpts{})
+			set.Invalidate(tc.mr, InvalidateTranslationsOpts{})
 			if len(ms.inv) != 0 {
 				t.Errorf("Invalidate(%v): got %+v, want none", tc.mr, ms.inv)
 			}

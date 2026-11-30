@@ -430,7 +430,7 @@ func (mm *MemoryManager) unmapLocked(ctx context.Context, ar hostarch.AddrRange,
 
 	// AddressSpace mappings and pmas must be invalidated before
 	// mm.removeVMAsLocked() => memmap.Mappable.RemoveMapping().
-	mm.Invalidate(ar, memmap.InvalidateOpts{InvalidatePrivate: true})
+	mm.InvalidateTranslations(ar, memmap.InvalidateTranslationsOpts{InvalidatePrivate: true})
 	return mm.removeVMAsLocked(ctx, ar, droppedIDs)
 }
 

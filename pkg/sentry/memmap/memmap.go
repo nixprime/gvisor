@@ -77,10 +77,10 @@ type Mappable interface {
 	// are translated, it returns a non-nil error explaining why.
 	//
 	// Translations are valid until invalidated by a callback to
-	// MappingSpace.Invalidate or until the caller removes its mapping of the
-	// translated range. Mappable implementations must ensure that IncRef may
-	// be called on all pages in a File that may be the result of a valid
-	// Translation.
+	// MappingSpace.InvalidateTranslations or until the caller removes its
+	// mapping of the translated range. Mappable implementations must ensure
+	// that IncRef may be called on all pages in a File that may be the result
+	// of a valid Translation.
 	//
 	// Preconditions:
 	//	* required.Length() > 0.
@@ -219,21 +219,22 @@ func (mr MappableRange) String() string {
 // MappingSpace represents a mutable mapping from hostarch.Addrs to (Mappable,
 // uint64 offset) pairs.
 type MappingSpace interface {
-	// Invalidate is called to notify the MappingSpace that values returned by
-	// previous calls to Mappable.Translate for offsets mapped by addresses in
-	// ar are no longer valid.
+	// InvalidateTranslations is called to notify the MappingSpace that values
+	// returned by previous calls to Mappable.Translate for offsets mapped by
+	// addresses in ar are no longer valid.
 	//
-	// Invalidate must not take any locks preceding mm.MemoryManager.activeMu
-	// in the lock order.
+	// InvalidateTranslations must not take any locks preceding
+	// mm.MemoryManager.activeMu in the lock order.
 	//
 	// Preconditions:
 	//	* ar.Length() != 0.
 	//	* ar must be page-aligned.
-	Invalidate(ar hostarch.AddrRange, opts InvalidateOpts)
+	InvalidateTranslations(ar hostarch.AddrRange, opts InvalidateTranslationsOpts)
 }
 
-// InvalidateOpts holds options to MappingSpace.Invalidate.
-type InvalidateOpts struct {
+// InvalidateTranslationsOpts holds options to
+// MappingSpace.InvalidateTranslations.
+type InvalidateTranslationsOpts struct {
 	// InvalidatePrivate is true if private pages in the invalidated region
 	// should also be discarded, causing their data to be lost.
 	InvalidatePrivate bool

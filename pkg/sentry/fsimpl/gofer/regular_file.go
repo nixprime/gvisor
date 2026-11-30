@@ -312,7 +312,7 @@ func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64
 
 	// Invalidate mappings of removed pages.
 	d.inode.mapsMu.Lock()
-	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
+	d.inode.mappings.Invalidate(mr, memmap.InvalidateTranslationsOpts{})
 	d.inode.mapsMu.Unlock()
 
 	// Finally free pages removed from the cache.
@@ -850,7 +850,7 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 	// unconditionally.
 	d.inode.mapsMu.Lock()
 	defer d.inode.mapsMu.Unlock()
-	d.inode.mappings.InvalidateAll(memmap.InvalidateOpts{})
+	d.inode.mappings.InvalidateAll(memmap.InvalidateTranslationsOpts{})
 
 	// Write the cache's contents back to the remote file so that if we have a
 	// host fd after restore, the remote file's contents are coherent.

@@ -270,7 +270,7 @@ func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.Fil
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
 func (i *inode) InvalidateUnsavable(ctx context.Context) error {
 	i.mapsMu.Lock()
-	i.mappings.InvalidateAll(memmap.InvalidateOpts{})
+	i.mappings.InvalidateAll(memmap.InvalidateTranslationsOpts{})
 	i.mapsMu.Unlock()
 	return nil
 }

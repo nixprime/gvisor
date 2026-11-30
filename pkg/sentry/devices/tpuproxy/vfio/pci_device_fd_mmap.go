@@ -62,6 +62,6 @@ func (fd *pciDeviceFD) Translate(ctx context.Context, required, optional memmap.
 func (fd *pciDeviceFD) InvalidateUnsavable(ctx context.Context) error {
 	fd.mapsMu.Lock()
 	defer fd.mapsMu.Unlock()
-	fd.mappings.InvalidateAll(memmap.InvalidateOpts{InvalidatePrivate: true})
+	fd.mappings.InvalidateAll(memmap.InvalidateTranslationsOpts{InvalidatePrivate: true})
 	return nil
 }
