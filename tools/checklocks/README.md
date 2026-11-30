@@ -87,10 +87,11 @@ type foo struct {
 }
 ```
 
-These semantics are enforceable on `sync.Mutex`, `sync.RWMutex` and
-`sync.Locker` fields. Semantics with respect to reading and writing are
+These semantics are enforceable on `sync.Mutex`, `sync.RWMutex`, `sync.Locker`,
+and `sync.RWLocker` fields. Semantics with respect to reading and writing are
 automatically detected and enforced. If an access is read-only, then the lock
-need only be held as a read lock, in the case of an `sync.RWMutex`.
+need only be held as a read lock, in the case of a `sync.RWMutex` or
+`sync.RWLocker`.
 
 The locks must be resolvable within the scope of the declaration. This means the
 lock must refer to one of:

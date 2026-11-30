@@ -14,7 +14,11 @@
 
 package test
 
-import "sync"
+import (
+	"sync"
+
+	gsync "gvisor.dev/gvisor/pkg/sync"
+)
 
 type lockerStruct struct {
 	mu sync.Locker
@@ -30,4 +34,24 @@ func testLockerValid(tc *lockerStruct) {
 
 func testLockerInvalid(tc *lockerStruct) {
 	tc.guardedField = 1 // +checklocksfail
+}
+
+type rwLockerStruct struct {
+	mu gsync.RWLocker
+	// +checklocks:mu
+	guardedField int
+}
+
+func testRWLockerValid(tc *rwLockerStruct) {
+	tc.mu.Lock()
+	tc.guardedField = 1
+	tc.mu.DowngradeLock()
+	_ = tc.guardedField
+	tc.mu.RUnlock()
+}
+
+func testRWLockerInvalidWriteUnderRLock(tc *rwLockerStruct) {
+	tc.mu.RLock()
+	tc.guardedField = 1 // +checklocksfail
+	tc.mu.RUnlock()
 }

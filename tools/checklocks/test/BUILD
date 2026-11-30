@@ -36,6 +36,7 @@ go_library(
     stateify = False,
     deps = [
         "//pkg/atomicbitops",
+        "//pkg/sync",
         "//tools/checklocks/test/crosspkg",
     ],
 )

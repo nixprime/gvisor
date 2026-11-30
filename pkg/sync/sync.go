@@ -8,3 +8,13 @@
 //
 // +checkalignedignore
 package sync
+
+// RWLocker represents an object that can be locked and unlocked for reading or
+// writing, and atomically downgraded from a write lock to a read lock.
+type RWLocker interface {
+	Lock()
+	Unlock()
+	RLock()
+	RUnlock()
+	DowngradeLock()
+}

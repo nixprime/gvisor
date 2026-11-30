@@ -113,6 +113,8 @@ func (m *RWMutex) DowngradeLock() {
 	m.mu.DowngradeLock()
 }
 
+var _ sync.RWLocker = (*RWMutex)(nil)
+
 var genericMarkIndex *locking.MutexClass
 
 // DO NOT REMOVE: The following function is automatically replaced.

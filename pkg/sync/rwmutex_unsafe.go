@@ -314,3 +314,8 @@ func (rw *RWMutex) DowngradeLock() {
 	// No note change for DowngradeLock.
 	rw.m.DowngradeLock()
 }
+
+var (
+	_ RWLocker = (*CrossGoroutineRWMutex)(nil)
+	_ RWLocker = (*RWMutex)(nil)
+)

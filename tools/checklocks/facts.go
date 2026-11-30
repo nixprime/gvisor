@@ -630,9 +630,10 @@ func (pc *passContext) findField(structType *types.Struct, fieldName string) (fi
 }
 
 var (
-	mutexRE   = regexp.MustCompile(".*Mutex")
-	rwMutexRE = regexp.MustCompile(".*RWMutex")
-	lockerRE  = regexp.MustCompile(".*sync.Locker")
+	mutexRE    = regexp.MustCompile(".*Mutex")
+	rwMutexRE  = regexp.MustCompile(".*RWMutex")
+	lockerRE   = regexp.MustCompile(".*sync.Locker")
+	rwLockerRE = regexp.MustCompile(".*sync.RWLocker")
 )
 
 type lockKind interface {
@@ -655,7 +656,7 @@ func (pc *passContext) lockKind(pos token.Pos, obj types.Object) lockKind {
 	// Check that it is indeed a mutex.
 	s := obj.Type().String()
 	switch {
-	case rwMutexRE.MatchString(s):
+	case rwMutexRE.MatchString(s), rwLockerRE.MatchString(s):
 		return &lockKindRWMutex{}
 	case mutexRE.MatchString(s), lockerRE.MatchString(s):
 		return &lockKindMutex{}
