@@ -52,6 +52,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
+	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
@@ -385,6 +386,11 @@ type Args struct {
 	// NoRootContainer boots without a root container: no gofer FDs, no root
 	// process. See container.Args.NoRootContainer.
 	NoRootContainer bool
+
+	// ForRestore indicates that the sandbox is being created immediately prior
+	// to restoring from a checkpoint, so boot-time main MemoryFile creation
+	// should not touch --app-memory-file-dir.
+	ForRestore bool
 }
 
 // New creates the sandbox process. The caller must call Destroy() on the
@@ -663,6 +669,15 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	}
 	if err := s.setRestoreOpts(conf, imagePath, directIO, &opt); err != nil {
 		return err
+	}
+
+	if conf.AppMemoryFileDir != "" {
+		appMemFile, err := openAppMemoryFile(conf.AppMemoryFileDir)
+		if err != nil {
+			return fmt.Errorf("opening application memory file: %w", err)
+		}
+		opt.HaveAppMemoryFile = true
+		opt.FilePayload.Files = append(opt.FilePayload.Files, appMemFile)
 	}
 
 	// If the platform needs a device FD we must pass it in.
@@ -1306,6 +1321,13 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	donations.DonateAndClose("dev-io-fd", args.DevIOFile)
 	donations.DonateAndClose("gofer-filestore-fds", args.GoferFilestoreFiles...)
 	donations.DonateAndClose("mounts-fd", args.MountsFile)
+	if conf.AppMemoryFileDir != "" && !args.ForRestore {
+		appMemFile, err := openAppMemoryFile(conf.AppMemoryFileDir)
+		if err != nil {
+			return fmt.Errorf("opening application memory file: %w", err)
+		}
+		donations.DonateAndClose("app-memory-fd", appMemFile)
+	}
 	var pinRing *os.File
 	if _, err := gvisorbinaries.FDParking.Path(); err != nil {
 		log.Warningf("PERF: Sidecar %q not found or usable (%v). This slows down gVisor sandbox teardown.", gvisorbinaries.FDParking.Name, err)
@@ -3631,4 +3653,42 @@ func rootfsUpperTarFlags(p string) int {
 		flags |= unix.O_NOFOLLOW
 	}
 	return flags
+}
+
+func openAppMemoryFile(dir string) (*os.File, error) {
+	f, isTmpfs, err := openAppMemoryFileInDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !isTmpfs {
+		log.Warningf("--app-memory-file-dir %q is not on tmpfs; performance and memory usage may suffer", dir)
+	}
+	return f, nil
+}
+
+func openAppMemoryFileInDir(dir string) (*os.File, bool, error) {
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, false, fmt.Errorf("opening directory %q: %w", dir, err)
+	}
+	defer unix.Close(dirFD)
+
+	var statfs unix.Statfs_t
+	isTmpfs := true
+	if err := unix.Fstatfs(dirFD, &statfs); err != nil {
+		log.Warningf("fstatfs(%q) failed: %v", dir, err)
+	} else {
+		isTmpfs = statfs.Type == unix.TMPFS_MAGIC
+	}
+
+	fd, err := unix.Openat2(dirFD, sentryapi.AppMemoryFileName, &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_EXCL | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Mode:    0600,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
+	})
+	if err != nil {
+		return nil, false, fmt.Errorf("creating %s in %q: %w", sentryapi.AppMemoryFileName, dir, err)
+	}
+	hostmm.IMAWorkAroundForMemFile(uintptr(fd))
+	return os.NewFile(uintptr(fd), filepath.Join(dir, sentryapi.AppMemoryFileName)), isTmpfs, nil
 }

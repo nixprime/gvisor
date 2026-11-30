@@ -101,6 +101,9 @@ type Boot struct {
 	// deviceFD is the file descriptor for the platform device file.
 	deviceFD int
 
+	// appMemoryFD is the file descriptor for the main application MemoryFile.
+	appMemoryFD int
+
 	// pinRingFD is the file descriptor of the donated pin ring.
 	// See `//pkg/pinring`.
 	pinRingFD int
@@ -298,6 +301,7 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&b.specFD, "spec-fd", -1, "required fd with the container spec")
 	f.IntVar(&b.controllerFD, "controller-fd", -1, "required FD of a stream socket for the control server that must be donated to this process")
 	f.IntVar(&b.deviceFD, "device-fd", -1, "FD for the platform device file")
+	f.IntVar(&b.appMemoryFD, "app-memory-fd", -1, "FD for the main application MemoryFile")
 	f.IntVar(&b.pinRingFD, "pin-ring-fd", -1, "FD of a disabled io_uring in which the sentry pins its expensive-to-release files")
 	f.Var(&b.ioFDs, "io-fds", "list of image FDs and/or socket FDs to connect gofer clients. They must follow this order: root first, then mounts as defined in the spec")
 	f.IntVar(&b.devIoFD, "dev-io-fd", -1, "FD to connect dev gofer client")
@@ -718,6 +722,11 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		timer.Reached("RDMA snapshot loaded")
 	}
 
+	var appMemoryFile *os.File
+	if b.appMemoryFD >= 0 {
+		appMemoryFile = os.NewFile(uintptr(b.appMemoryFD), sentryapi.AppMemoryFileName)
+	}
+
 	// Create the loader.
 	bootArgs := boot.Args{
 		ID:                  f.Arg(0),
@@ -725,6 +734,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		Conf:                conf,
 		ControllerFD:        b.controllerFD,
 		Device:              fd.New(b.deviceFD),
+		AppMemoryFile:       appMemoryFile,
 		PinRingFD:           b.pinRingFD,
 		CPUDMALatencyFD:     b.cpuDMALatencyFD,
 		GoferFDs:            b.ioFDs.GetArray(),

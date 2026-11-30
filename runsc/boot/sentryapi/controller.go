@@ -116,11 +116,13 @@ type RestoreOpts struct {
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file.
 	// 3. optional checkpoint pages file.
-	// 4. optional platform device file.
+	// 4. optional main application MemoryFile.
+	// 5. optional platform device file.
 	urpc.FilePayload
-	HavePagesFile  bool
-	HaveDeviceFile bool
-	Background     bool
+	HavePagesFile     bool
+	HaveAppMemoryFile bool
+	HaveDeviceFile    bool
+	Background        bool
 
 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
 	// domain socket connected to a URPC server implementing

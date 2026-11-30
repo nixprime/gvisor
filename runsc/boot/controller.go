@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -428,7 +429,19 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	}
 
 	// Create the main MemoryFile.
-	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP, memoryAccountingMode(cm.l.root.conf.AppMemoryAccounting))
+	var appMemFile *os.File
+	if o.HaveAppMemoryFile {
+		idx := len(o.Files) - 1
+		if o.HaveDeviceFile {
+			idx--
+		}
+		appMemFD, err := o.ReleaseFD(idx)
+		if err != nil {
+			return err
+		}
+		appMemFile = os.NewFile(uintptr(appMemFD.Release()), sentryapi.AppMemoryFileName)
+	}
+	cm.restorer.mainMF, err = createMemoryFile(appMemFile, cm.l.root.conf.AppHugePages, cm.l.hostTHP, memoryAccountingMode(cm.l.root.conf.AppMemoryAccounting))
 	if err != nil {
 		return fmt.Errorf("creating memory file: %v", err)
 	}

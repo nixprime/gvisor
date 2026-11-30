@@ -506,6 +506,10 @@ type Args struct {
 	// Device is an optional argument that is passed to the platform. The Loader
 	// takes ownership of this file and may close it at any time.
 	Device *fd.FD
+	// AppMemoryFile is an optional backing file for the main application
+	// MemoryFile. If nil, a memfd is created instead. The Loader takes
+	// ownership of this file.
+	AppMemoryFile *os.File
 	// GoferFDs is an array of FDs used to connect with the Gofer. The Loader
 	// takes ownership of these FDs and may close them at any time.
 	GoferFDs []int
@@ -674,6 +678,13 @@ func shouldEnableClockMonotonicRaw(spec *specs.Spec, conf *config.Config) bool {
 // New initializes a new kernel loader configured by spec.
 // New also handles setting up a kernel for restoring a container.
 func New(args Args) (*Loader, error) {
+	cleanAppMem := cleanup.Make(func() {
+		if args.AppMemoryFile != nil {
+			_ = args.AppMemoryFile.Close()
+		}
+	})
+	defer cleanAppMem.Clean()
+
 	stopProfilingRuntime := profile.Start(args.ProfileOpts)
 	stopProfiling := func() {
 		stopProfilingRuntime()
@@ -866,7 +877,9 @@ func New(args Args) (*Loader, error) {
 	}
 
 	// Create memory file.
-	mf, err := createMemoryFile(args.Conf.AppHugePages, args.HostTHP, memoryAccountingMode(args.Conf.AppMemoryAccounting))
+	appMemoryFile := args.AppMemoryFile
+	args.AppMemoryFile = nil
+	mf, err := createMemoryFile(appMemoryFile, args.Conf.AppHugePages, args.HostTHP, memoryAccountingMode(args.Conf.AppMemoryAccounting))
 	if err != nil {
 		return nil, fmt.Errorf("creating memory file: %w", err)
 	}
@@ -1321,19 +1334,24 @@ func memoryManagerOpts(conf *config.Config) mm.MemoryManagerOpts {
 	return opts
 }
 
-func createMemoryFile(appHugePages bool, hostTHP HostTHP, memAcctMode pgalloc.MemoryAccountingMode) (*pgalloc.MemoryFile, error) {
-	const memfileName = "runsc-memory"
-	memfd, err := memutil.CreateMemFD(memfileName, 0)
-	if err != nil {
-		return nil, fmt.Errorf("error creating memfd: %w", err)
-	}
-	memfile := os.NewFile(uintptr(memfd), memfileName)
-
+func createMemoryFile(memfile *os.File, appHugePages bool, hostTHP HostTHP, memAcctMode pgalloc.MemoryAccountingMode) (*pgalloc.MemoryFile, error) {
 	mfopts := pgalloc.MemoryFileOpts{
 		MemoryAccounting: memAcctMode,
 		// We can't enable pgalloc.MemoryFileOpts.UseHostMemcgPressure even if
 		// there are memory cgroups specified, because at this point we're already
 		// in a mount namespace in which the relevant cgroupfs is not visible.
+	}
+	if memfile == nil {
+		const memfileName = "runsc-memory"
+		memfd, err := memutil.CreateMemFD(memfileName, 0)
+		if err != nil {
+			return nil, fmt.Errorf("error creating memfd: %w", err)
+		}
+		memfile = os.NewFile(uintptr(memfd), memfileName)
+	} else {
+		// Callers donating an explicit backing file perform the IMA workaround
+		// outside the sandbox.
+		mfopts.DisableIMAWorkAround = true
 	}
 	if appHugePages {
 		switch hostTHP.ShmemEnabled {

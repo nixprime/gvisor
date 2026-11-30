@@ -24,6 +24,10 @@ import (
 const (
 	Bind   = "bind"
 	Nonefs = "none"
+
+	// AppMemoryFileName is the file name created inside --app-memory-file-dir
+	// for the main application MemoryFile.
+	AppMemoryFileName = "main.mem"
 )
 
 // SelfFilestorePath returns the path at which the self filestore file is

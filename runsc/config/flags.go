@@ -144,6 +144,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 
 	// Flags that control sandbox runtime behavior: MM related.
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
+	flagSet.String("app-memory-file-dir", "", "directory in which to create main.mem for the main application MemoryFile rather than using a memfd")
 	flagSet.Int("fault-alloc-align-shift", -1, "binary logarithm of allocation size for app page faults on private anonymous mappings")
 	flagSet.Int("fault-copy-align-shift", -1, "binary logarithm of allocation size for app page faults on copy-on-write mappings")
 	flagSet.Var(AppMemoryAccountingCommitted.Ptr(), "app-memory-accounting", "controls application memory accounting behavior. One of: 'committed' (account pages asynchronously after host kernel does), 'allocated' (account pages when allocated in-sandbox).")

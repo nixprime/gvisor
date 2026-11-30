@@ -3314,3 +3314,27 @@ func TestRestoreHostFSAccess(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateMemoryFileCustomFile(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "main.mem")
+	if err != nil {
+		t.Fatalf("CreateTemp failed: %v", err)
+	}
+	name := f.Name()
+	mf, err := createMemoryFile(f, false /* appHugePages */, HostTHP{}, 0)
+	if err != nil {
+		t.Fatalf("createMemoryFile failed: %v", err)
+	}
+	defer mf.Destroy()
+
+	var st1, st2 unix.Stat_t
+	if err := unix.Stat(name, &st1); err != nil {
+		t.Fatalf("Stat(%q) failed: %v", name, err)
+	}
+	if err := unix.Fstat(int(mf.File().Fd()), &st2); err != nil {
+		t.Fatalf("Fstat(mf.File()) failed: %v", err)
+	}
+	if st1.Dev != st2.Dev || st1.Ino != st2.Ino {
+		t.Errorf("MemoryFile backing file (%d:%d) does not match %q (%d:%d)", st2.Dev, st2.Ino, name, st1.Dev, st1.Ino)
+	}
+}

@@ -741,3 +741,46 @@ func TestMountDirectory(t *testing.T) {
 	default:
 	}
 }
+
+func TestOpenAppMemoryFile(t *testing.T) {
+	dir := t.TempDir()
+	f, isTmpfs, err := openAppMemoryFileInDir(dir)
+	if err != nil {
+		t.Fatalf("openAppMemoryFileInDir(%q) failed: %v", dir, err)
+	}
+	defer f.Close()
+
+	var statfs unix.Statfs_t
+	if err := unix.Statfs(dir, &statfs); err != nil {
+		t.Fatalf("Statfs(%q) failed: %v", dir, err)
+	}
+	wantTmpfs := statfs.Type == unix.TMPFS_MAGIC
+	if isTmpfs != wantTmpfs {
+		t.Errorf("openAppMemoryFileInDir(%q) isTmpfs = %v, want %v", dir, isTmpfs, wantTmpfs)
+	}
+
+	memPath := filepath.Join(dir, "main.mem")
+	fi, err := os.Stat(memPath)
+	if err != nil {
+		t.Fatalf("Stat(%q) failed: %v", memPath, err)
+	}
+	if !fi.Mode().IsRegular() {
+		t.Errorf("%q is not a regular file: mode=%v", memPath, fi.Mode())
+	}
+
+	// Reject pre-existing main.mem.
+	if fDup, _, err := openAppMemoryFileInDir(dir); err == nil {
+		fDup.Close()
+		t.Errorf("openAppMemoryFileInDir(%q) succeeded on existing main.mem, want error", dir)
+	}
+
+	// Reject symlinks at main.mem.
+	dir2 := t.TempDir()
+	if err := os.Symlink(memPath, filepath.Join(dir2, "main.mem")); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+	if f2, _, err := openAppMemoryFileInDir(dir2); err == nil {
+		f2.Close()
+		t.Errorf("openAppMemoryFileInDir(%q) succeeded on symlink, want error", dir2)
+	}
+}

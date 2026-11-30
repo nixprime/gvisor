@@ -92,6 +92,9 @@ func TestFromFlags(t *testing.T) {
 	if err := testFlags.Lookup("gofer-network-namespace").Value.Set("host"); err != nil {
 		t.Errorf("Flag set: %v", err)
 	}
+	if err := testFlags.Lookup("app-memory-file-dir").Value.Set("/dev/shm/appmem"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
 
 	c, err := NewFromFlags(testFlags)
 	if err != nil {
@@ -99,6 +102,9 @@ func TestFromFlags(t *testing.T) {
 	}
 	if want := "some-path"; c.RootDir != want {
 		t.Errorf("RootDir=%v, want: %v", c.RootDir, want)
+	}
+	if want := "/dev/shm/appmem"; c.AppMemoryFileDir != want {
+		t.Errorf("AppMemoryFileDir=%q, want: %q", c.AppMemoryFileDir, want)
 	}
 	if want := true; c.Debug != want {
 		t.Errorf("Debug=%v, want: %v", c.Debug, want)

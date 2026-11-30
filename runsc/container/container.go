@@ -509,6 +509,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			FSRestoreImagePaths: args.FSRestoreImagePaths,
 			FSRestoreDirect:     args.FSRestoreDirect,
 			NoRootContainer:     args.NoRootContainer,
+			ForRestore:          args.CheckpointDirPath != "",
 			NvidiaDriverVersion: nvidiaDriverVersion,
 		}
 		sand, err := sandbox.New(conf, sandArgs)
