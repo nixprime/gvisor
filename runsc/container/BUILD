@@ -58,6 +58,7 @@ go_test(
         "container_test.go",
         "devices_test.go",
         "fscheckpoint_cordon_test.go",
+        "memoryfile_overlay_test.go",
         "metric_server_test.go",
         "multi_container_save_restore_test.go",
         "multi_container_test.go",
@@ -88,6 +89,7 @@ go_test(
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/seccheck/scsdk",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/fscheckpoint",
         "//pkg/sentry/fscheckpoint:fscheckpoint_proto_go_proto",
@@ -228,6 +230,7 @@ go_test(
     srcs = [
         "cli_bench_test.go",
         "lifecycle_bench_test.go",
+        "memoryfile_overlay_bench_test.go",
     ],
     args = [
         "-test.bench=.",
@@ -248,10 +251,13 @@ go_test(
     ],
     deps = [
         "//pkg/log",
+        "//pkg/state/statefile",
         "//pkg/test/testutil",
         "//runsc/config",
         "//runsc/flag",
+        "//runsc/sandbox",
         "//runsc/specutils",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

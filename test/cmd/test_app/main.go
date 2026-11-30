@@ -69,6 +69,7 @@ func main() {
 	subcommands.Register(new(getXattr), "")
 	subcommands.Register(new(segfault), "")
 	subcommands.Register(new(stateWorkload), "")
+	subcommands.Register(new(memoryOverlay), "")
 	subcommands.Register(new(vdsoClock), "")
 
 	flag.Parse()
