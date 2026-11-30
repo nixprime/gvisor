@@ -45,6 +45,7 @@ go_template_instance(
 go_library(
     name = "memmap",
     srcs = [
+        "fd_range_seq_unsafe.go",
         "file_range.go",
         "mappable_range.go",
         "mapping_set.go",
@@ -66,6 +67,7 @@ go_test(
     name = "memmap_test",
     size = "small",
     srcs = [
+        "fd_range_seq_test.go",
         "mapping_set_test.go",
         "memmap_test.go",
     ],

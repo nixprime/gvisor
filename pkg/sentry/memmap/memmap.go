@@ -668,3 +668,14 @@ func (MappableNoHugepages) MayUseHugepages() bool {
 func (fr FileRange) String() string {
 	return fmt.Sprintf("[%#x, %#x)", fr.Start, fr.End)
 }
+
+// FDRange couples a file descriptor with a FileRange.
+type FDRange struct {
+	FD int
+	FileRange
+}
+
+// String implements fmt.Stringer.String.
+func (fdr FDRange) String() string {
+	return fmt.Sprintf("{FD:%d FileRange:%s}", fdr.FD, fdr.FileRange)
+}
